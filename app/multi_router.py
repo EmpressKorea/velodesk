@@ -394,7 +394,7 @@ def test_provider(provider: dict[str, Any]) -> dict[str, Any]:
     ok, txt, ms = call_provider_chat(
         provider,
         [{"role": "user", "content": "Reply OK only."}],
-        max_tokens=32,
+        max_tokens=160,
     )
     return {"ok": ok, "latency_ms": ms, "reply": txt[:120], "model": provider.get("model", "")}
 
