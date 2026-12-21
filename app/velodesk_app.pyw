@@ -29,6 +29,7 @@ import fast_actions
 import multi_router
 import realtime_voice
 import velodesk_engine
+import voice_engine
 import win_native
 
 SLASH_COMMANDS: list[tuple[str, str]] = [
@@ -53,6 +54,7 @@ WAKE_FILE = win_native.data_dir() / "ui-wake.signal"
 HOTKEY_SUMMON = 101     # Ctrl+Alt+Space
 HOTKEY_VOICE = 102      # Ctrl+Alt+V
 HOTKEY_STOP = 103       # Ctrl+Shift+X
+HOTKEY_LIVE_CHAT = 104  # Alt+V (One-key instant live voice conversation)
 
 MODES = [
     ("act", "화면 제어", "Skydive처럼 화면을 보고 마우스·키보드로 직접 작업"),
@@ -612,7 +614,7 @@ class VeloDeskDesk(QtWidgets.QWidget):
         self._voice_silence_since = 0.0
         self._last_input_was_voice = False
         self._live_conv = bool(self.cfg.get("live_conversation", False))
-        self.speaker = fast_actions.VoiceSpeaker()
+        self.speaker = voice_engine.StreamingVoiceSpeaker(preferred_engine=str(self.cfg.get("voice_engine", "auto")))
         self._last_wake_mtime = WAKE_FILE.stat().st_mtime if WAKE_FILE.exists() else 0.0
         init_live = engine_bridge.get_status_snapshot().get("live") or {}
         self._last_live_time = str(init_live.get("time", "")) if init_live.get("state") != "running" else ""
@@ -680,7 +682,7 @@ class VeloDeskDesk(QtWidgets.QWidget):
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
         hwnd = int(self.winId())
-        for hk in (HOTKEY_SUMMON, HOTKEY_VOICE, HOTKEY_STOP):
+        for hk in (HOTKEY_SUMMON, HOTKEY_VOICE, HOTKEY_STOP, HOTKEY_LIVE_CHAT):
             win_native.unregister_hotkey(hwnd, hk)
         self.esc_watcher.stop()
         self.speaker.stop()
@@ -692,16 +694,29 @@ class VeloDeskDesk(QtWidgets.QWidget):
         hwnd = int(self.winId())
         win_native.register_hotkey(hwnd, HOTKEY_SUMMON, win_native.MOD_CONTROL | win_native.MOD_ALT, win_native.VK_SPACE)
         win_native.register_hotkey(hwnd, HOTKEY_VOICE, win_native.MOD_CONTROL | win_native.MOD_ALT, win_native.VK_V)
+        win_native.register_hotkey(hwnd, HOTKEY_LIVE_CHAT, win_native.MOD_ALT, win_native.VK_V)
         win_native.register_hotkey(hwnd, HOTKEY_STOP, win_native.MOD_CONTROL | win_native.MOD_SHIFT, win_native.VK_X)
 
     def handle_hotkey(self, hk_id: int) -> None:
         if hk_id == HOTKEY_SUMMON:
             self.summon()
-        elif hk_id == HOTKEY_VOICE:
-            self.summon(focus_input=False)
-            self._toggle_voice()
+        elif hk_id in (HOTKEY_VOICE, HOTKEY_LIVE_CHAT):
+            self._hotkey_instant_talk()
         elif hk_id == HOTKEY_STOP:
+            self._set_live_conv(False)
             self._stop_current()
+
+    def _hotkey_instant_talk(self) -> None:
+        self.summon(focus_input=False)
+        if self._recording:
+            self._stop_voice(run_transcribe=True)
+            return
+        if not self._live_conv:
+            self._set_live_conv(True)
+        self.speaker.stop()
+        if self.runner.is_running:
+            self.runner.stop(silent=True)
+        self._start_voice()
 
     def summon(self, focus_input: bool = True) -> None:
         if not self.isVisible():
@@ -1839,6 +1854,8 @@ class VeloDeskDesk(QtWidgets.QWidget):
     def _on_stream_updated(self, text: str) -> None:
         self._streaming_text = text
         self._stream_dirty = True
+        if self._last_input_was_voice and self.cfg.get("voice_tts", True):
+            self.speaker.feed_stream(text)
 
     def _on_ui_tick(self) -> None:
         # Flush live streamed tokens cleanly (~16-30fps, zero flicker)
@@ -1882,7 +1899,7 @@ class VeloDeskDesk(QtWidgets.QWidget):
         if self._last_input_was_voice and summary and summary != "중지됨":
             if self.cfg.get("voice_tts", True):
                 on_done = (lambda: self.signals.relistenRequested.emit()) if self._live_conv else None
-                self.speaker.speak(summary, on_done=on_done)
+                self.speaker.finish_stream(summary, on_done=on_done)
             elif self._live_conv and ok:
                 QtCore.QTimer.singleShot(350, self._on_relisten_requested)
 
