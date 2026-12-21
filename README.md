@@ -2,7 +2,7 @@
 
 **Ultra-fast Rust + C++20 AVX2 SIMD AI Desktop Engine, Multi-AI Concurrent Router & Skydive-class Floating Command Bar for Windows.**
 
-[![CI](https://github.com/davidlee9023/velodesk/actions/workflows/ci.yml/badge.svg)](https://github.com/davidlee9023/velodesk/actions/workflows/ci.yml)
+[![CI](https://github.com/EmpressKorea/velodesk/actions/workflows/ci.yml/badge.svg)](https://github.com/EmpressKorea/velodesk/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Core-Rust%20%2B%20C%2B%2B20%20AVX2-orange.svg)](#architecture)
 [![MCP](https://img.shields.io/badge/MCP%202.0-16%20Native%20Tools-10B981.svg)](#mcp-server)
@@ -82,7 +82,7 @@ flowchart LR
 
 ### 1. Build Native Rust + C++20 Engine
 ```powershell
-git clone https://github.com/davidlee9023/velodesk.git
+git clone https://github.com/EmpressKorea/velodesk.git
 cd velodesk
 pwsh scripts/build.ps1
 ```
