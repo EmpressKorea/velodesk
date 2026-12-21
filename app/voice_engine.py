@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import ctypes
 import io
 import os
 import queue
@@ -32,6 +33,19 @@ from pathlib import Path
 from typing import Callable, Optional
 
 CREATE_NO_WINDOW = 0x08000000
+
+_WINMM = None
+if os.name == "nt":
+    try:
+        _WINMM = ctypes.windll.winmm
+        _WINMM.PlaySoundW.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint]
+        _WINMM.PlaySoundW.restype = ctypes.c_int
+    except Exception:
+        _WINMM = None
+
+_SND_ASYNC = 0x0001
+_SND_NODEFAULT = 0x0002
+_SND_MEMORY = 0x0004
 
 LOCAL_TTS_PORT = int(os.environ.get("VELODESK_TTS_PORT", "47832"))
 LOCAL_TTS_URL = os.environ.get("VELODESK_TTS_URL", f"http://127.0.0.1:{LOCAL_TTS_PORT}").rstrip("/")
@@ -229,6 +243,7 @@ class StreamingVoiceSpeaker:
         self._speaking = False
         self._last_engine_used = ""
         self._http = None
+        self._pinned_buf = None  # keeps ctypes WAV buffer alive while winmm plays asynchronously
 
         # Streaming turn state
         self._stream_active = False
@@ -273,11 +288,12 @@ class StreamingVoiceSpeaker:
                 wq.put_nowait(None)
             except Exception:
                 pass
-        try:
-            import winsound
-            winsound.PlaySound(None, 0)
-        except Exception:
-            pass
+        if _WINMM is not None:
+            try:
+                _WINMM.PlaySoundW(None, None, 0)
+            except Exception:
+                pass
+        self._pinned_buf = None
         if p and p.poll() is None:
             try:
                 p.kill()
@@ -589,19 +605,49 @@ class StreamingVoiceSpeaker:
     # ---------------- Playback ----------------
 
     def _play_wav_ram(self, wav_bytes: bytes, cancel_ev: threading.Event) -> None:
-        if cancel_ev.is_set():
+        if cancel_ev.is_set() or not wav_bytes:
             return
+        dur_s = _wav_duration_s(wav_bytes)
+        # Native Win32 winmm.PlaySoundW supports true pinned-RAM SND_MEMORY | SND_ASYNC
+        # (Python's winsound module rejects SND_MEMORY | SND_ASYNC with RuntimeError!)
+        if _WINMM is not None:
+            try:
+                buf = ctypes.create_string_buffer(wav_bytes, len(wav_bytes))
+                self._pinned_buf = buf
+                ok = _WINMM.PlaySoundW(ctypes.addressof(buf), None, _SND_MEMORY | _SND_ASYNC | _SND_NODEFAULT)
+                if ok:
+                    end_at = time.monotonic() + min(35.0, dur_s + 0.10)
+                    while time.monotonic() < end_at:
+                        if cancel_ev.wait(0.03):
+                            _WINMM.PlaySoundW(None, None, 0)
+                            self._pinned_buf = None
+                            return
+                    self._pinned_buf = None
+                    return
+            except Exception:
+                self._pinned_buf = None
+        # Safe fallback: temp WAV + SND_FILENAME | SND_ASYNC
+        import tempfile
+        import winsound
+        tmp = None
         try:
-            import winsound
-            dur_s = _wav_duration_s(wav_bytes)
-            winsound.PlaySound(wav_bytes, winsound.SND_MEMORY | winsound.SND_ASYNC)
-            end_at = time.monotonic() + min(30.0, dur_s + 0.08)
+            fd, tmp = tempfile.mkstemp(prefix="velodesk_tts_", suffix=".wav")
+            os.close(fd)
+            Path(tmp).write_bytes(wav_bytes)
+            winsound.PlaySound(tmp, winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT)
+            end_at = time.monotonic() + min(35.0, dur_s + 0.10)
             while time.monotonic() < end_at:
                 if cancel_ev.wait(0.03):
                     winsound.PlaySound(None, 0)
                     return
         except Exception:
             pass
+        finally:
+            if tmp:
+                try:
+                    Path(tmp).unlink(missing_ok=True)
+                except Exception:
+                    pass
 
     def _play_sapi_utf8(self, clean: str, cancel_ev: threading.Event) -> None:
         if cancel_ev.is_set() or not clean:
