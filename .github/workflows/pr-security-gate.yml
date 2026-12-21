@@ -1,0 +1,115 @@
+name: PR Security & Safety Gate
+
+on:
+  pull_request:
+    branches: [ main ]
+
+permissions:
+  contents: read
+
+jobs:
+  pr-security-gate:
+    name: PR Security Gate
+    runs-on: windows-latest
+    steps:
+      - name: Checkout PR head with base history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run automated security, anti-malware & safety-guard audit
+        shell: pwsh
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+        run: |
+          python - << 'PYEOF'
+          import os, re, subprocess, sys
+
+          base = os.environ["BASE_SHA"]
+          head = os.environ["HEAD_SHA"]
+          author = os.environ.get("PR_AUTHOR", "unknown")
+
+          changed = subprocess.check_output(
+              ["git", "diff", "--name-only", f"{base}...{head}"],
+              text=True, encoding="utf-8", errors="replace"
+          ).splitlines()
+
+          diff_text = subprocess.check_output(
+              ["git", "diff", "--unified=0", f"{base}...{head}"],
+              text=True, encoding="utf-8", errors="replace"
+          )
+          added_lines = [
+              ln[1:] for ln in diff_text.splitlines()
+              if ln.startswith("+") and not ln.startswith("+++")
+          ]
+          added_blob = "\n".join(added_lines)
+
+          # 1. Hard-block dangerous malware / exfiltration / obfuscation / secret patterns
+          BLOCK_RULES = [
+              ("Obfuscated PowerShell", r"(?i)(?:powershell|pwsh)[^\n]*(?:-enc\b|-encodedcommand\b|frombase64string|invoke-expression|\biex\s*\()"),
+              ("Webhook / Telegram Exfiltration", r"(?i)(?:discord(?:app)?\.com/api/webhooks/|api\.telegram\.org/bot)"),
+              ("Windows Persistence Injection", r"(?i)(?:CurrentVersion\\Run|schtasks\s+/create|HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run)"),
+              ("Credential / Browser Store Harvesting", r"(?i)(?:\\.git-credentials|Chrome\\User Data\\Default\\Login Data|\\.ssh/id_rsa|\\.aws/credentials)"),
+              ("Committed Secret / API Key", r"(?:sk-proj-[A-Za-z0-9_-]{20,}|sk-svca[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{30,}|gho_[A-Za-z0-9]{30,}|AKIA[0-9A-Z]{16})"),
+              ("Takeover Guard Bypass", r"(?i)(?:VELODESK_GUARD\s*=\s*[\"']?0|OPENSKY_GUARD\s*=\s*[\"']?0)"),
+          ]
+
+          # Exclude the security gate itself from triggering its own regex strings
+          non_gate_diff = subprocess.check_output(
+              ["git", "diff", "--unified=0", f"{base}...{head}", "--", ".", ":(exclude).github/workflows/pr-security-gate.yml"],
+              text=True, encoding="utf-8", errors="replace"
+          )
+          non_gate_added = "\n".join(
+              ln[1:] for ln in non_gate_diff.splitlines()
+              if ln.startswith("+") and not ln.startswith("+++")
+          )
+
+          block_hits = []
+          for label, pat in BLOCK_RULES:
+              m = re.search(pat, non_gate_added)
+              if m:
+                  block_hits.append((label, m.group(0)[:80]))
+
+          # 2. High-sensitivity safety files that require careful human/AI review
+          SENSITIVE_FILES = (
+              ".github/workflows/",
+              "core/src/guard.rs",
+              "core/src/uia.rs",
+              "core/src/input.rs",
+              "core/src/audit.rs",
+              "SECURITY.md",
+          )
+          sensitive_touched = [
+              f for f in changed
+              if any(f.startswith(s) or f == s for s in SENSITIVE_FILES)
+          ]
+
+          summary_lines = [
+              f"## 🛡️ VeloDesk PR Security Gate",
+              f"- **Author**: `@{author}`",
+              f"- **Changed files**: `{len(changed)}`",
+          ]
+          if sensitive_touched:
+              summary_lines.append(f"- ⚠️ **High-sensitivity safety files modified** (manual AI/owner review strongly recommended): " + ", ".join(f"`{f}`" for f in sensitive_touched))
+          else:
+              summary_lines.append("- ✅ No core safety/workflow files modified.")
+
+          if block_hits:
+              summary_lines.append("\n### ❌ BLOCKED — Suspicious / Unsafe Patterns Detected")
+              for label, sample in block_hits:
+                  summary_lines.append(f"- **{label}**: `{sample}`")
+          else:
+              summary_lines.append("\n### ✅ PASS — No malware, exfiltration, obfuscation, or leaked secrets detected.")
+
+          summary_md = "\n".join(summary_lines) + "\n"
+          print(summary_md)
+          step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if step_summary:
+              with open(step_summary, "a", encoding="utf-8") as sf:
+                  sf.write(summary_md)
+
+          if block_hits:
+              sys.exit(1)
+          PYEOF
