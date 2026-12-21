@@ -267,9 +267,11 @@ pub fn describe(step: &Value) -> String {
 
 const POINTER_ACTIONS: &[&str] = &[
     "click", "left_click", "double_click", "doubleclick", "triple_click", "right_click", "rightclick", "context_click",
-    "middle_click", "move", "hover", "mouse_move", "drag", "left_click_drag", "mouse_down", "mouse_up", "scroll",
+    "middle_click", "move", "hover", "mouse_move", "move_rel", "mouse_rel", "look", "drag", "left_click_drag", "mouse_down", "mouse_up", "scroll",
 ];
-const INPUT_ACTIONS: &[&str] = &["press", "key", "hotkey", "keys", "key_down", "hold", "key_up", "release", "type", "write"];
+const INPUT_ACTIONS: &[&str] = &[
+    "press", "key", "hotkey", "keys", "key_down", "hold", "key_up", "release", "game_hold", "hold_keys", "game_key", "scancode_press", "type", "write",
+];
 /// Steps that only look or draw non-interactive visual guides: never wait for the desktop lock.
 const LOOK_ACTIONS: &[&str] = &["wait", "sleep", "screenshot", "cursor_position", "cursor", "label", "box", "line", "arrow", "circle", "highlight"];
 pub const ACTIONS: &str = "click, double_click, triple_click, right_click, middle_click, move, drag, mouse_down, mouse_up, scroll, press, key_down, key_up, type, open, focus, window, wait, invoke, set_value, label, box, line, arrow, circle, clipboard, login, screenshot, cursor_position";
@@ -572,6 +574,14 @@ impl<'a> Run<'a> {
                 let (x, y) = self.go(step)?;
                 Ok(json!(format!("moved to {x},{y}")))
             }
+            "move_rel" | "mouse_rel" | "look" => {
+                let dx = num(step, "dx").unwrap_or(0.0).clamp(-4000.0, 4000.0) as i32;
+                let dy = num(step, "dy").unwrap_or(0.0).clamp(-4000.0, 4000.0) as i32;
+                let steps_n = num(step, "steps").unwrap_or(6.0).clamp(1.0, 120.0) as u32;
+                let step_ms = num(step, "step_ms").unwrap_or(8.0).clamp(0.0, 50.0) as u64;
+                input::move_rel(dx, dy, steps_n, step_ms, &|| self.guard.check())?;
+                Ok(json!(format!("moved relative dx={dx} dy={dy}")))
+            }
             "mouse_down" | "mouse_up" => {
                 self.go(step)?;
                 input::button(Button::parse(text(step, "button").unwrap_or("left"))?, action == "mouse_up")?;
@@ -627,6 +637,21 @@ impl<'a> Run<'a> {
                     input::key(k, true)?;
                 }
                 Ok(json!("keys released"))
+            }
+            "game_hold" | "hold_keys" => {
+                let keys_str = text(step, "keys").or(text(step, "key")).or_err("game_hold needs keys, e.g. \"w+shift\"")?;
+                let keys = input::parse_chord(keys_str)?;
+                let ms = num(step, "ms").or(num(step, "hold_ms")).unwrap_or(250.0).clamp(15.0, 10_000.0) as u64;
+                let scancode = step.get("scancode").and_then(|v| v.as_bool()).unwrap_or(true);
+                input::hold_keys(&keys, ms, scancode, &|| self.guard.check())?;
+                Ok(json!(format!("held {keys_str} for {ms} ms (scancode={scancode})")))
+            }
+            "game_key" | "scancode_press" => {
+                let keys_str = text(step, "keys").or(text(step, "key")).or_err("game_key needs keys")?;
+                let keys = input::parse_chord(keys_str)?;
+                let ms = num(step, "ms").unwrap_or(45.0).clamp(15.0, 2000.0) as u64;
+                input::hold_keys(&keys, ms, true, &|| self.guard.check())?;
+                Ok(json!(format!("game_key {keys_str} ({ms} ms)")))
             }
             "type" | "write" => self.type_text(step),
             "open" | "launch" | "start" => {

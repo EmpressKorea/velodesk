@@ -348,6 +348,15 @@ pub fn benchmark() -> R<Value> {
         .unwrap_or(0);
     let uia_ms = t_uia.elapsed().as_secs_f64() * 1000.0;
 
+    // 8. C++20 Game Color Blob + Motion Centroid Reflex Benchmarks
+    let t_blob = Instant::now();
+    let blobs = vision::find_color_blobs(&frame1, (240, 40, 40), 40, 60, 80)?;
+    let blob_ms = t_blob.elapsed().as_secs_f64() * 1000.0;
+
+    let t_mot = Instant::now();
+    let mot = vision::motion_centroid(&frame1, &frame2, 18)?;
+    let mot_ms = t_mot.elapsed().as_secs_f64() * 1000.0;
+
     let r2 = |v: f64| (v * 100.0).round() / 100.0;
     Ok(json!({
         "engine": vision::engine_info(),
@@ -365,6 +374,8 @@ pub fn benchmark() -> R<Value> {
         "diff_tiles": diff.total_tiles,
         "template_match_ok": mt.found != 0 && (mt.x - ox as i32).abs() <= 1 && (mt.y - oy as i32).abs() <= 1,
         "template_match_score": r2(mt.score as f64),
+        "game_color_blobs_found": blobs.count,
+        "game_motion_pixels": mot.moving_pixels,
         "uia_controls": tree_count,
         "timings_ms": {
             "gdi_capture": r2(cap_ms),
@@ -374,8 +385,163 @@ pub fn benchmark() -> R<Value> {
             "cpp20_dhash64": r2(hash_ms),
             "cpp20_region_stats": r2(st_ms),
             "cpp20_template_match_48x48": r2(tpl_ms),
+            "cpp20_color_blobs": r2(blob_ms),
+            "cpp20_motion_centroid": r2(mot_ms),
             "uia_semantic_tree": r2(uia_ms),
         }
+    }))
+}
+
+/// Parse "#RRGGBB", "R,G,B", or named presets ("red", "green", "cyan", "gold", "blue", "magenta").
+pub fn parse_rgb(spec: &str) -> R<(u8, u8, u8)> {
+    let s = spec.trim().to_ascii_lowercase();
+    match s.as_str() {
+        "red" | "enemy" | "hazard" => return Ok((235, 45, 45)),
+        "green" | "go" | "play" | "hp" => return Ok((45, 220, 90)),
+        "cyan" | "target" | "orb" => return Ok((35, 225, 245)),
+        "gold" | "yellow" | "coin" => return Ok((245, 210, 45)),
+        "blue" => return Ok((50, 130, 245)),
+        "magenta" | "purple" | "boss" => return Ok((225, 55, 225)),
+        "white" => return Ok((245, 245, 245)),
+        _ => {}
+    }
+    if let Some(hex) = s.strip_prefix('#') {
+        if hex.len() == 6 {
+            let r = u8::from_str_radix(&hex[0..2], 16).or_err("invalid hex R")?;
+            let g = u8::from_str_radix(&hex[2..4], 16).or_err("invalid hex G")?;
+            let b = u8::from_str_radix(&hex[4..6], 16).or_err("invalid hex B")?;
+            return Ok((r, g, b));
+        }
+    }
+    let parts: Vec<&str> = s.split(',').collect();
+    if parts.len() == 3 {
+        let r = parts[0].trim().parse::<u8>().or_err("invalid R")?;
+        let g = parts[1].trim().parse::<u8>().or_err("invalid G")?;
+        let b = parts[2].trim().parse::<u8>().or_err("invalid B")?;
+        return Ok((r, g, b));
+    }
+    Err(format!("invalid color '{spec}' (use #RRGGBB, R,G,B, or red/green/cyan/gold/blue/magenta)"))
+}
+
+/// Ultra-fast C++20 Game Reflex Vision Scan: finds up to 8 color-matched targets + frame luma/edge/dhash in <6ms.
+pub fn game_scan(
+    target: &Target,
+    color_spec: &str,
+    tol: u8,
+    min_sat: u8,
+    min_pixels: u32,
+) -> R<Value> {
+    let t0 = Instant::now();
+    let rgb = parse_rgb(color_spec)?;
+    let t_cap = Instant::now();
+    let frame = capture::capture(target, false)?;
+    let cap_ms = t_cap.elapsed().as_secs_f64() * 1000.0;
+
+    let t_blob = Instant::now();
+    let res = vision::find_color_blobs(&frame, rgb, tol, min_sat, min_pixels)?;
+    let blob_ms = t_blob.elapsed().as_secs_f64() * 1000.0;
+
+    let st = vision::region_stats(&frame)?;
+    let h = vision::dhash64(&frame);
+    let blobs: Vec<Value> = res.blobs[..res.count.min(8) as usize]
+        .iter()
+        .map(|b| {
+            json!({
+                "cx": frame.origin.x + b.cx,
+                "cy": frame.origin.y + b.cy,
+                "x": frame.origin.x + b.x,
+                "y": frame.origin.y + b.y,
+                "w": b.w,
+                "h": b.h,
+                "pixels": b.pixels,
+            })
+        })
+        .collect();
+    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+    Ok(json!({
+        "found": res.count > 0,
+        "count": res.count,
+        "total_matching_pixels": res.total_matching_pixels,
+        "color_rgb": [rgb.0, rgb.1, rgb.2],
+        "blobs": blobs,
+        "frame": {"x": frame.origin.x, "y": frame.origin.y, "w": frame.w, "h": frame.h},
+        "dhash_hex": format!("{h:016x}"),
+        "stats": {
+            "mean_luma": r2(st.mean_luma as f64),
+            "stddev_luma": r2(st.stddev_luma as f64),
+            "edge_density": r2(st.edge_density as f64),
+            "is_dark": st.is_dark != 0,
+            "is_blank": st.stddev_luma < 2.0,
+        },
+        "timing_ms": {
+            "capture": r2(cap_ms),
+            "cpp20_blobs": r2(blob_ms),
+            "total": r2(t0.elapsed().as_secs_f64() * 1000.0),
+        },
+        "engine": vision::engine_info(),
+    }))
+}
+
+/// Ultra-fast C++20 Game Motion & Freeze Detector: tracks moving object centroid + detects soft-lock freezes.
+pub fn game_motion(target: &Target, sample_ms: u64, threshold: u8) -> R<Value> {
+    let t0 = Instant::now();
+    let f1 = capture::capture(target, false)?;
+    std::thread::sleep(Duration::from_millis(sample_ms.clamp(16, 1000)));
+    let f2 = capture::capture(target, false)?;
+    let t_mot = Instant::now();
+    let m = vision::motion_centroid(&f1, &f2, threshold)?;
+    let mot_ms = t_mot.elapsed().as_secs_f64() * 1000.0;
+    let h1 = vision::dhash64(&f1);
+    let h2 = vision::dhash64(&f2);
+    let ham = vision::hamming64(h1, h2);
+    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+    Ok(json!({
+        "moving": m.moving_pixels > 0,
+        "is_frozen": m.moving_ratio < 0.0005 && ham == 0,
+        "moving_pixels": m.moving_pixels,
+        "moving_ratio": (m.moving_ratio * 10000.0).round() / 10000.0,
+        "dhash_hamming": ham,
+        "centroid": {"x": f2.origin.x + m.cx, "y": f2.origin.y + m.cy},
+        "bbox": {"x": f2.origin.x + m.bbox.x, "y": f2.origin.y + m.bbox.y, "w": m.bbox.w, "h": m.bbox.h},
+        "timing_ms": {
+            "cpp20_motion": r2(mot_ms),
+            "total": r2(t0.elapsed().as_secs_f64() * 1000.0),
+        },
+        "engine": vision::engine_info(),
+    }))
+}
+
+/// Native single-call Reflex Brain: C++20 color-blob locate -> instant aim & click in ~10ms (0 LLM tokens).
+pub fn game_aim_click(
+    session: &mut Session,
+    target: &Target,
+    color_spec: &str,
+    tol: u8,
+    min_sat: u8,
+    min_pixels: u32,
+    button: &str,
+) -> R<Value> {
+    let t0 = Instant::now();
+    let scan = game_scan(target, color_spec, tol, min_sat, min_pixels)?;
+    if !scan["found"].as_bool().unwrap_or(false) {
+        return Ok(json!({
+            "clicked": false,
+            "reason": "target_not_found",
+            "scan": scan,
+        }));
+    }
+    let b0 = &scan["blobs"][0];
+    let cx = b0["cx"].as_i64().unwrap_or(0);
+    let cy = b0["cy"].as_i64().unwrap_or(0);
+    let step = json!({"action": "click", "x": cx, "y": cy, "button": button, "coords": "screen"});
+    let act_res = steps::run(session, &[step], Coords::Screen, 1)?;
+    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+    Ok(json!({
+        "clicked": true,
+        "target": {"x": cx, "y": cy, "pixels": b0["pixels"]},
+        "total_ms": r2(t0.elapsed().as_secs_f64() * 1000.0),
+        "action": act_res,
+        "scan_ms": scan["timing_ms"],
     }))
 }
 

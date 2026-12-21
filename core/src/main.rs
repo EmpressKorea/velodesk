@@ -64,7 +64,7 @@ fn positional(args: &[String]) -> Vec<&str> {
             skip = false;
             continue;
         }
-        if ["--max", "--window", "--monitor", "--file", "--find", "--lang", "--args", "--wait", "--ms", "--threshold", "--min-ratio", "--settle", "--timeout", "--port"].contains(&a.as_str()) {
+        if ["--max", "--window", "--monitor", "--file", "--find", "--lang", "--args", "--wait", "--ms", "--threshold", "--min-ratio", "--settle", "--timeout", "--port", "--color", "--tol", "--min-sat", "--min-pixels", "--sample-ms"].contains(&a.as_str()) {
             skip = true;
             continue;
         }
@@ -117,6 +117,22 @@ fn run(args: &[String]) -> R<i32> {
         }
         "tree" => {
             print(&nextgen::compact_tree(opt(rest, "--window"), has(rest, "--all"), 250)?);
+            Ok(0)
+        }
+        "game-scan" | "game_scan" => {
+            let target = steps::target_from(opt(rest, "--window"), None, None)?;
+            let color = opt(rest, "--color").or_else(|| positional(rest).first().copied()).unwrap_or("cyan");
+            let tol = opt(rest, "--tol").and_then(|v| v.parse::<u8>().ok()).unwrap_or(45);
+            let min_sat = opt(rest, "--min-sat").and_then(|v| v.parse::<u8>().ok()).unwrap_or(50);
+            let min_pixels = opt(rest, "--min-pixels").and_then(|v| v.parse::<u32>().ok()).unwrap_or(80);
+            print(&nextgen::game_scan(&target, color, tol, min_sat, min_pixels)?);
+            Ok(0)
+        }
+        "game-motion" | "game_motion" => {
+            let target = steps::target_from(opt(rest, "--window"), None, None)?;
+            let sample_ms = opt(rest, "--sample-ms").and_then(|v| v.parse::<u64>().ok()).unwrap_or(60);
+            let thr = opt(rest, "--threshold").and_then(|v| v.parse::<u8>().ok()).unwrap_or(18);
+            print(&nextgen::game_motion(&target, sample_ms, thr)?);
             Ok(0)
         }
         "flow" => {

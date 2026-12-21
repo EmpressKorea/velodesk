@@ -58,6 +58,36 @@ pub struct VeloRegionStats {
     pub is_dark: i32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VeloBlob {
+    pub cx: i32,
+    pub cy: i32,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub pixels: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VeloBlobResult {
+    pub count: u32,
+    pub total_matching_pixels: u32,
+    pub blobs: [VeloBlob; 8],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VeloMotionResult {
+    pub moving_pixels: u32,
+    pub moving_ratio: f32,
+    pub cx: i32,
+    pub cy: i32,
+    pub bbox: VeloRect,
+}
+
 extern "C" {
     fn velo_vision_info() -> *const c_char;
     fn velo_vision_has_avx2() -> i32;
@@ -95,6 +125,26 @@ extern "C" {
         w: u32,
         h: u32,
         out_stats: *mut VeloRegionStats,
+    ) -> i32;
+    fn velo_find_color_blobs_bgra(
+        bgra: *const u8,
+        w: u32,
+        h: u32,
+        target_r: u8,
+        target_g: u8,
+        target_b: u8,
+        tol: u8,
+        min_sat: u8,
+        min_pixels: u32,
+        out_blobs: *mut VeloBlobResult,
+    ) -> i32;
+    fn velo_motion_centroid_bgra(
+        prev_bgra: *const u8,
+        curr_bgra: *const u8,
+        w: u32,
+        h: u32,
+        diff_threshold: u8,
+        out_motion: *mut VeloMotionResult,
     ) -> i32;
 }
 
@@ -218,6 +268,55 @@ pub fn region_stats(frame: &Frame) -> R<VeloRegionStats> {
     Ok(out)
 }
 
+pub fn find_color_blobs(
+    frame: &Frame,
+    target_rgb: (u8, u8, u8),
+    tol: u8,
+    min_sat: u8,
+    min_pixels: u32,
+) -> R<VeloBlobResult> {
+    let mut out = VeloBlobResult::default();
+    let ok = unsafe {
+        velo_find_color_blobs_bgra(
+            frame.bgra.as_ptr(),
+            frame.w,
+            frame.h,
+            target_rgb.0,
+            target_rgb.1,
+            target_rgb.2,
+            tol,
+            min_sat,
+            min_pixels,
+            &mut out,
+        )
+    };
+    if ok == 0 {
+        return Err("C++20 find_color_blobs failed".into());
+    }
+    Ok(out)
+}
+
+pub fn motion_centroid(prev: &Frame, curr: &Frame, diff_threshold: u8) -> R<VeloMotionResult> {
+    if prev.w != curr.w || prev.h != curr.h {
+        return Err(format!("frame size mismatch: {}x{} vs {}x{}", prev.w, prev.h, curr.w, curr.h));
+    }
+    let mut out = VeloMotionResult::default();
+    let ok = unsafe {
+        velo_motion_centroid_bgra(
+            prev.bgra.as_ptr(),
+            curr.bgra.as_ptr(),
+            curr.w,
+            curr.h,
+            diff_threshold,
+            &mut out,
+        )
+    };
+    if ok == 0 {
+        return Err("C++20 motion_centroid failed".into());
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -291,5 +390,41 @@ mod tests {
         assert!(st.mean_luma < 20.0);
         let h1 = dhash64(&dark);
         assert_eq!(hamming64(h1, h1), 0);
+    }
+
+    #[test]
+    fn cpp20_color_blobs_detects_target_cluster() {
+        let mut f = solid_frame(320, 240, 20, 20, 20);
+        // Paint a bright red target circle/square at (200..232, 110..142)
+        for y in 110..142u32 {
+            for x in 200..232u32 {
+                let off = ((y * 320 + x) * 4) as usize;
+                f.bgra[off] = 25;      // B
+                f.bgra[off + 1] = 30;  // G
+                f.bgra[off + 2] = 235; // R
+            }
+        }
+        let res = find_color_blobs(&f, (235, 30, 25), 35, 60, 100).unwrap();
+        assert_eq!(res.count, 1);
+        let b = res.blobs[0];
+        assert!((b.cx - 216).abs() <= 2 && (b.cy - 126).abs() <= 2, "got ({}, {})", b.cx, b.cy);
+        assert!(b.pixels >= 900);
+    }
+
+    #[test]
+    fn cpp20_motion_centroid_tracks_moving_object() {
+        let f1 = solid_frame(320, 240, 15, 15, 15);
+        let mut f2 = solid_frame(320, 240, 15, 15, 15);
+        for y in 40..80u32 {
+            for x in 100..140u32 {
+                let off = ((y * 320 + x) * 4) as usize;
+                f2.bgra[off] = 200;
+                f2.bgra[off + 1] = 240;
+                f2.bgra[off + 2] = 255;
+            }
+        }
+        let m = motion_centroid(&f1, &f2, 20).unwrap();
+        assert!(m.moving_pixels >= 1500);
+        assert!((m.cx - 120).abs() <= 2 && (m.cy - 60).abs() <= 2, "got ({}, {})", m.cx, m.cy);
     }
 }

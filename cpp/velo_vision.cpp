@@ -505,4 +505,198 @@ int32_t velo_region_stats_bgra(
     return 1;
 }
 
+int32_t velo_find_color_blobs_bgra(
+    const uint8_t* bgra,
+    uint32_t w,
+    uint32_t h,
+    uint8_t target_r,
+    uint8_t target_g,
+    uint8_t target_b,
+    uint8_t tol,
+    uint8_t min_sat,
+    uint32_t min_pixels,
+    VeloBlobResult* out_blobs
+) {
+    if (!bgra || !out_blobs || w == 0 || h == 0) return 0;
+    std::memset(out_blobs, 0, sizeof(VeloBlobResult));
+
+    constexpr uint32_t CELL = 16u;
+    const uint32_t gw = (w + CELL - 1u) / CELL;
+    const uint32_t gh = (h + CELL - 1u) / CELL;
+    const uint32_t step = (static_cast<uint64_t>(w) * h > 500000ull) ? 2u : 1u;
+    const uint32_t weight = step * step;
+
+    struct CellAcc {
+        uint32_t count = 0;
+        uint64_t sum_x = 0;
+        uint64_t sum_y = 0;
+        uint32_t min_x = UINT32_MAX;
+        uint32_t min_y = UINT32_MAX;
+        uint32_t max_x = 0;
+        uint32_t max_y = 0;
+    };
+    std::vector<CellAcc> grid(static_cast<size_t>(gw) * gh);
+
+    const int tr = static_cast<int>(target_r);
+    const int tg = static_cast<int>(target_g);
+    const int tb = static_cast<int>(target_b);
+    const int itol = static_cast<int>(tol);
+    const int imin_sat = static_cast<int>(min_sat);
+    const size_t stride = static_cast<size_t>(w) * 4;
+    uint32_t total_match = 0;
+
+    for (uint32_t y = 0; y < h; y += step) {
+        const uint8_t* row = bgra + static_cast<size_t>(y) * stride;
+        const uint32_t gy = y / CELL;
+        for (uint32_t x = 0; x < w; x += step) {
+            const uint8_t* p = row + static_cast<size_t>(x) * 4;
+            const int b = p[0], g = p[1], r = p[2];
+            if (std::abs(r - tr) <= itol && std::abs(g - tg) <= itol && std::abs(b - tb) <= itol) {
+                if (imin_sat > 0) {
+                    const int cmax = std::max(r, std::max(g, b));
+                    const int cmin = std::min(r, std::min(g, b));
+                    if (cmax - cmin < imin_sat) continue;
+                }
+                CellAcc& c = grid[static_cast<size_t>(gy) * gw + (x / CELL)];
+                c.count += weight;
+                c.sum_x += static_cast<uint64_t>(x) * weight;
+                c.sum_y += static_cast<uint64_t>(y) * weight;
+                if (x < c.min_x) c.min_x = x;
+                if (y < c.min_y) c.min_y = y;
+                if (x > c.max_x) c.max_x = x;
+                if (y > c.max_y) c.max_y = y;
+                total_match += weight;
+            }
+        }
+    }
+    out_blobs->total_matching_pixels = total_match;
+    if (total_match == 0) return 1;
+
+    // 8-connected BFS across active 16x16 cells
+    std::vector<uint8_t> visited(static_cast<size_t>(gw) * gh, 0);
+    std::vector<uint32_t> queue;
+    queue.reserve(256);
+    std::vector<VeloBlob> found;
+    found.reserve(16);
+
+    for (uint32_t gy = 0; gy < gh; ++gy) {
+        for (uint32_t gx = 0; gx < gw; ++gx) {
+            const size_t idx0 = static_cast<size_t>(gy) * gw + gx;
+            if (visited[idx0] || grid[idx0].count == 0) continue;
+            visited[idx0] = 1;
+            queue.clear();
+            queue.push_back(static_cast<uint32_t>(idx0));
+
+            uint32_t pixels = 0;
+            uint64_t sum_x = 0, sum_y = 0;
+            uint32_t min_x = UINT32_MAX, min_y = UINT32_MAX, max_x = 0, max_y = 0;
+
+            size_t head = 0;
+            while (head < queue.size()) {
+                const uint32_t cur = queue[head++];
+                const CellAcc& c = grid[cur];
+                pixels += c.count;
+                sum_x += c.sum_x;
+                sum_y += c.sum_y;
+                if (c.min_x < min_x) min_x = c.min_x;
+                if (c.min_y < min_y) min_y = c.min_y;
+                if (c.max_x > max_x) max_x = c.max_x;
+                if (c.max_y > max_y) max_y = c.max_y;
+
+                const uint32_t cy = cur / gw;
+                const uint32_t cx = cur % gw;
+                for (int dy = -1; dy <= 1; ++dy) {
+                    const int ny = static_cast<int>(cy) + dy;
+                    if (ny < 0 || ny >= static_cast<int>(gh)) continue;
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        if (dx == 0 && dy == 0) continue;
+                        const int nx = static_cast<int>(cx) + dx;
+                        if (nx < 0 || nx >= static_cast<int>(gw)) continue;
+                        const size_t nidx = static_cast<size_t>(ny) * gw + static_cast<size_t>(nx);
+                        if (!visited[nidx] && grid[nidx].count > 0) {
+                            visited[nidx] = 1;
+                            queue.push_back(static_cast<uint32_t>(nidx));
+                        }
+                    }
+                }
+            }
+
+            if (pixels >= min_pixels && min_x <= max_x && min_y <= max_y) {
+                VeloBlob b{};
+                b.cx = static_cast<int32_t>(sum_x / pixels);
+                b.cy = static_cast<int32_t>(sum_y / pixels);
+                b.x = static_cast<int32_t>(min_x);
+                b.y = static_cast<int32_t>(min_y);
+                b.w = static_cast<int32_t>(max_x - min_x + step);
+                b.h = static_cast<int32_t>(max_y - min_y + step);
+                b.pixels = pixels;
+                found.push_back(b);
+            }
+        }
+    }
+
+    std::sort(found.begin(), found.end(), [](const VeloBlob& a, const VeloBlob& b) {
+        return a.pixels > b.pixels;
+    });
+    const uint32_t keep = static_cast<uint32_t>(std::min<size_t>(found.size(), 8u));
+    out_blobs->count = keep;
+    for (uint32_t i = 0; i < keep; ++i) out_blobs->blobs[i] = found[i];
+    return 1;
+}
+
+int32_t velo_motion_centroid_bgra(
+    const uint8_t* prev_bgra,
+    const uint8_t* curr_bgra,
+    uint32_t w,
+    uint32_t h,
+    uint8_t diff_threshold,
+    VeloMotionResult* out_motion
+) {
+    if (!prev_bgra || !curr_bgra || !out_motion || w == 0 || h == 0) return 0;
+    std::memset(out_motion, 0, sizeof(VeloMotionResult));
+
+    const uint32_t step = (static_cast<uint64_t>(w) * h > 500000ull) ? 2u : 1u;
+    const uint32_t weight = step * step;
+    const int thr3 = static_cast<int>(diff_threshold) * 3;
+    const size_t stride = static_cast<size_t>(w) * 4;
+
+    uint32_t moving = 0;
+    uint32_t sampled = 0;
+    uint64_t sum_x = 0, sum_y = 0;
+    uint32_t min_x = UINT32_MAX, min_y = UINT32_MAX, max_x = 0, max_y = 0;
+
+    for (uint32_t y = 0; y < h; y += step) {
+        const uint8_t* pr = prev_bgra + static_cast<size_t>(y) * stride;
+        const uint8_t* cr = curr_bgra + static_cast<size_t>(y) * stride;
+        for (uint32_t x = 0; x < w; x += step) {
+            const size_t off = static_cast<size_t>(x) * 4;
+            const int d = std::abs(static_cast<int>(pr[off]) - static_cast<int>(cr[off]))
+                        + std::abs(static_cast<int>(pr[off + 1]) - static_cast<int>(cr[off + 1]))
+                        + std::abs(static_cast<int>(pr[off + 2]) - static_cast<int>(cr[off + 2]));
+            sampled += weight;
+            if (d >= thr3) {
+                moving += weight;
+                sum_x += static_cast<uint64_t>(x) * weight;
+                sum_y += static_cast<uint64_t>(y) * weight;
+                if (x < min_x) min_x = x;
+                if (y < min_y) min_y = y;
+                if (x > max_x) max_x = x;
+                if (y > max_y) max_y = y;
+            }
+        }
+    }
+
+    out_motion->moving_pixels = moving;
+    out_motion->moving_ratio = sampled > 0 ? static_cast<float>(moving) / static_cast<float>(sampled) : 0.0f;
+    if (moving > 0 && min_x <= max_x && min_y <= max_y) {
+        out_motion->cx = static_cast<int32_t>(sum_x / moving);
+        out_motion->cy = static_cast<int32_t>(sum_y / moving);
+        out_motion->bbox.x = static_cast<int32_t>(min_x);
+        out_motion->bbox.y = static_cast<int32_t>(min_y);
+        out_motion->bbox.w = static_cast<int32_t>(max_x - min_x + step);
+        out_motion->bbox.h = static_cast<int32_t>(max_y - min_y + step);
+    }
+    return 1;
+}
+
 } // extern "C"

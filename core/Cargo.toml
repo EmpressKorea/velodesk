@@ -1,6 +1,6 @@
 [package]
 name = "velodesk"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2021"
 description = "VeloDesk — Ultra-fast Rust + C++20 SIMD Windows AI Desktop Engine, Multi-AI Concurrent Router, Visual Template Matcher & MCP Server"
 license = "MIT"

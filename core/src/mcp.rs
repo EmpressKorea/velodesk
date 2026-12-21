@@ -47,7 +47,18 @@ fn tools() -> Value {
          "inputSchema": {"type": "object", "required": ["marks"], "properties": {"marks": {"type": "array", "items": {"type": "object"}}, "coords": {"type": "string"}, "ms": {"type": "integer"}}}},
         {"name": "flow_run", "description": "Run a deterministic zero-LLM VeloFlow workflow JSON at native speed.",
          "inputSchema": {"type": "object", "required": ["flow"], "properties": {"flow": {"type": "object"}}}},
-        {"name": "bench", "description": "Run live Rust + C++20 AVX2 hardware benchmark.", "inputSchema": {"type": "object", "properties": {}}}
+        {"name": "game_scan", "description": "Sub-1ms C++20 Game Reflex Vision: finds up to 8 largest color-matched target/hazard/button blobs + luma/edge/dhash stats.",
+         "inputSchema": {"type": "object", "properties": {
+            "window": {"type": "string"}, "region": {"type": "object"}, "color": {"type": "string"},
+            "tol": {"type": "integer"}, "min_sat": {"type": "integer"}, "min_pixels": {"type": "integer"}}}},
+        {"name": "game_motion", "description": "Sub-1ms C++20 Game Motion & Freeze Tracker: computes moving-object centroid, bbox, moving_ratio, and is_frozen flag.",
+         "inputSchema": {"type": "object", "properties": {
+            "window": {"type": "string"}, "region": {"type": "object"}, "sample_ms": {"type": "integer"}, "threshold": {"type": "integer"}}}},
+        {"name": "game_aim_click", "description": "Single-call C++20 Game Reflex: capture -> color-blob locate -> instant aim & click in ~10ms (0 LLM tokens).",
+         "inputSchema": {"type": "object", "properties": {
+            "window": {"type": "string"}, "region": {"type": "object"}, "color": {"type": "string"},
+            "tol": {"type": "integer"}, "min_sat": {"type": "integer"}, "min_pixels": {"type": "integer"}, "button": {"type": "string"}}}},
+        {"name": "bench", "description": "Run live Rust + C++20 AVX2 hardware benchmark (including game color-blob and motion vision).", "inputSchema": {"type": "object", "properties": {}}}
     ])
 }
 
@@ -171,6 +182,29 @@ fn call(session: &mut Session, name: &str, args: &Value) -> R<Vec<Value>> {
             Ok(vec![text_block(&steps::annotate(session, marks, coords, ms)?)])
         }
         "flow_run" => Ok(vec![text_block(&crate::nextgen::run_flow(session, &args["flow"])?)]),
+        "game_scan" => {
+            let target = steps::target_from(args["window"].as_str(), args.get("monitor"), args.get("region"))?;
+            let color = args["color"].as_str().unwrap_or("cyan");
+            let tol = args["tol"].as_u64().unwrap_or(45).clamp(1, 255) as u8;
+            let min_sat = args["min_sat"].as_u64().unwrap_or(50).clamp(0, 255) as u8;
+            let min_pixels = args["min_pixels"].as_u64().unwrap_or(80).clamp(1, 500_000) as u32;
+            Ok(vec![text_block(&crate::nextgen::game_scan(&target, color, tol, min_sat, min_pixels)?)])
+        }
+        "game_motion" => {
+            let target = steps::target_from(args["window"].as_str(), args.get("monitor"), args.get("region"))?;
+            let sample_ms = args["sample_ms"].as_u64().unwrap_or(60).clamp(16, 1000);
+            let thr = args["threshold"].as_u64().unwrap_or(18).clamp(1, 255) as u8;
+            Ok(vec![text_block(&crate::nextgen::game_motion(&target, sample_ms, thr)?)])
+        }
+        "game_aim_click" => {
+            let target = steps::target_from(args["window"].as_str(), args.get("monitor"), args.get("region"))?;
+            let color = args["color"].as_str().unwrap_or("cyan");
+            let tol = args["tol"].as_u64().unwrap_or(45).clamp(1, 255) as u8;
+            let min_sat = args["min_sat"].as_u64().unwrap_or(50).clamp(0, 255) as u8;
+            let min_pixels = args["min_pixels"].as_u64().unwrap_or(80).clamp(1, 500_000) as u32;
+            let button = args["button"].as_str().unwrap_or("left");
+            Ok(vec![text_block(&crate::nextgen::game_aim_click(session, &target, color, tol, min_sat, min_pixels, button)?)])
+        }
         "bench" => Ok(vec![text_block(&crate::nextgen::benchmark()?)]),
         other => Err(format!("unknown tool '{other}'")),
     }

@@ -485,21 +485,133 @@ def execute_fast_intent(intent: dict, on_screenshot: Optional[Callable[[str], No
 
 
 class VoiceSpeaker:
-    """Fast, non-blocking Korean/English spoken voice reply using Windows SAPI with instant barge-in cancel."""
+    """Studio-quality Korean/English spoken voice reply with instant barge-in cancel.
+
+    Pipeline:
+      1. Primary: OpenAI Neural TTS (`gpt-4o-mini-tts`, voice `coral`, 24kHz WAV in RAM via winsound)
+         when the user has connected an OpenAI API key.
+      2. Offline Fallback: Windows SAPI5 with Base64-encoded UTF-8 transfer (100% immune to Windows
+         PowerShell CP949/EUC-KR mojibake) at natural Rate=0.
+    """
 
     def __init__(self):
         self._lock = threading.Lock()
         self._proc: Optional[subprocess.Popen] = None
+        self._cancel: Optional[threading.Event] = None
+        self._http = None
 
     def stop(self) -> None:
         with self._lock:
             p = self._proc
             self._proc = None
+            ev = self._cancel
+            self._cancel = None
+        if ev is not None:
+            ev.set()
+        try:
+            import winsound
+            winsound.PlaySound(None, 0)
+        except Exception:
+            pass
         if p and p.poll() is None:
             try:
                 p.kill()
             except Exception:
                 pass
+
+    def _get_openai_key(self) -> str:
+        try:
+            import multi_router
+            cfg = multi_router.load_providers_config()
+            p = (cfg.get("providers") or {}).get("openai") or {}
+            k = str(p.get("api_key") or "").strip()
+            if k:
+                return k
+        except Exception:
+            pass
+        return os.environ.get("OPENAI_API_KEY", "").strip()
+
+    def _speak_openai_neural(self, clean: str, cancel_ev: threading.Event) -> bool:
+        api_key = self._get_openai_key()
+        if not api_key:
+            return False
+        try:
+            import io
+            import wave
+            import winsound
+            import httpx
+
+            if self._http is None or self._http.is_closed:
+                self._http = httpx.Client(http2=True, timeout=10.0)
+            r = self._http.post(
+                "https://api.openai.com/v1/audio/speech",
+                headers={"Authorization": f"Bearer {api_key}"},
+                json={
+                    "model": "gpt-4o-mini-tts",
+                    "voice": "coral",
+                    "input": clean,
+                    "response_format": "wav",
+                    "instructions": "Speak naturally, warmly, and clearly in the text's language at a normal conversational pace.",
+                },
+            )
+            if r.status_code != 200 or len(r.content) < 200 or cancel_ev.is_set():
+                return False
+            wav_bytes = r.content
+            dur_s = 3.0
+            try:
+                with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+                    dur_s = wf.getnframes() / float(max(1, wf.getframerate()))
+            except Exception:
+                pass
+            if cancel_ev.is_set():
+                return True
+            winsound.PlaySound(wav_bytes, winsound.SND_MEMORY | winsound.SND_ASYNC)
+            end_at = time.monotonic() + min(30.0, dur_s + 0.15)
+            while time.monotonic() < end_at:
+                if cancel_ev.wait(0.05):
+                    try:
+                        winsound.PlaySound(None, 0)
+                    except Exception:
+                        pass
+                    break
+            return True
+        except Exception:
+            return False
+
+    def _speak_sapi_utf8(self, clean: str, cancel_ev: threading.Event) -> None:
+        import base64
+
+        b64 = base64.b64encode(clean.encode("utf-8")).decode("ascii")
+        has_ko = bool(re.search(r"[가-힣]", clean))
+        voice_filter = "ko*" if has_ko else "en*"
+        ps = (
+            "Add-Type -AssemblyName System.Speech; "
+            "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+            f"$v = $s.GetInstalledVoices() | Where-Object {{ $_.VoiceInfo.Culture.Name -like '{voice_filter}' }} | Select-Object -First 1; "
+            "if ($v) { $s.SelectVoice($v.VoiceInfo.Name) }; "
+            "$s.Rate = 0; "
+            f"$txt = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{b64}')); "
+            "if ($txt) { $s.Speak($txt) }; "
+            "$s.Dispose();"
+        )
+        if cancel_ev.is_set():
+            return
+        try:
+            proc = subprocess.Popen(
+                ["powershell", "-NoProfile", "-Command", ps],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=CREATE_NO_WINDOW,
+            )
+            with self._lock:
+                self._proc = proc
+            proc.wait(timeout=25)
+        except Exception:
+            pass
+        finally:
+            with self._lock:
+                self._proc = None
 
     def speak(self, text: str, on_done: Optional[Callable[[], None]] = None) -> None:
         self.stop()
@@ -508,36 +620,19 @@ class VoiceSpeaker:
             if on_done:
                 on_done()
             return
+        cancel_ev = threading.Event()
+        with self._lock:
+            self._cancel = cancel_ev
 
         def _worker() -> None:
-            ps = (
-                "Add-Type -AssemblyName System.Speech; "
-                "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
-                "$ko = $s.GetInstalledVoices() | Where-Object { $_.VoiceInfo.Culture.Name -like 'ko*' } | Select-Object -First 1; "
-                "if ($ko) { $s.SelectVoice($ko.VoiceInfo.Name) }; "
-                "$s.Rate = 2; "
-                "$txt = [Console]::In.ReadToEnd(); "
-                "if ($txt) { $s.Speak($txt) }; "
-                "$s.Dispose();"
-            )
             try:
-                proc = subprocess.Popen(
-                    ["powershell", "-NoProfile", "-Command", ps],
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    text=True,
-                    encoding="utf-8",
-                    creationflags=CREATE_NO_WINDOW,
-                )
-                with self._lock:
-                    self._proc = proc
-                proc.communicate(input=clean, timeout=25)
-            except Exception:
-                pass
+                if not self._speak_openai_neural(clean, cancel_ev):
+                    if not cancel_ev.is_set():
+                        self._speak_sapi_utf8(clean, cancel_ev)
             finally:
                 with self._lock:
-                    self._proc = None
+                    if self._cancel is cancel_ev:
+                        self._cancel = None
                 if on_done:
                     try:
                         on_done()
@@ -548,17 +643,19 @@ class VoiceSpeaker:
 
     @staticmethod
     def _clean_for_speech(text: str) -> str:
-        t = re.sub(r"https?://\S+", "", text or "")
-        t = re.sub(r"[`*_#>\[\]()]", " ", t)
+        t = re.sub(r"```[\s\S]*?```", " ", text or "")
+        t = re.sub(r"\[([^\]]+)\]\([^\)]+\)", r"\1", t)
+        t = re.sub(r"https?://\S+", "", t)
+        t = re.sub(r"⚡\s*[\d.]+s", "", t)
+        t = re.sub(r"[`*_#>\[\]()•·|]", " ", t)
         t = re.sub(r"\s+", " ", t).strip()
-        # Keep spoken answers crisp like Skydive (first 2 sentences, max 180 chars)
-        if len(t) > 180:
+        if len(t) > 220:
             parts = re.split(r"(?<=[.!?다요])\s+", t)
             acc = ""
             for p in parts:
-                if len(acc) + len(p) <= 180:
+                if len(acc) + len(p) <= 220:
                     acc = (acc + " " + p).strip()
                 else:
                     break
-            t = acc or t[:180]
+            t = acc or t[:220]
         return t

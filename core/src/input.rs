@@ -10,6 +10,7 @@ use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, SetCursorPos};
 
 const MARK: usize = 0x4F53_4B59; // "OSKY" in dwExtraInfo
 static HELD_KEYS: Mutex<Vec<u16>> = Mutex::new(Vec::new());
+static HELD_SCANCODES: Mutex<Vec<u16>> = Mutex::new(Vec::new());
 static HELD_BUTTONS: Mutex<Vec<Button>> = Mutex::new(Vec::new());
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -111,6 +112,30 @@ pub fn glide_to(x: i32, y: i32, ms: u64, check: &dyn Fn() -> R<()>) -> R<()> {
     Ok(())
 }
 
+/// True relative mouse delta movement (MOUSEEVENTF_MOVE without ABSOLUTE) for 3D FPS/TPS
+/// camera rotation and smooth aiming inside games that lock the cursor.
+pub fn move_rel(dx: i32, dy: i32, steps: u32, step_ms: u64, check: &dyn Fn() -> R<()>) -> R<()> {
+    let n = steps.clamp(1, 120) as i32;
+    let mut sent_x = 0i32;
+    let mut sent_y = 0i32;
+    for i in 1..=n {
+        check()?;
+        let target_x = (dx as i64 * i as i64 / n as i64) as i32;
+        let target_y = (dy as i64 * i as i64 / n as i64) as i32;
+        let step_dx = target_x - sent_x;
+        let step_dy = target_y - sent_y;
+        if step_dx != 0 || step_dy != 0 {
+            send(&[mouse_input(step_dx, step_dy, 0, MOUSEEVENTF_MOVE)])?;
+            sent_x = target_x;
+            sent_y = target_y;
+        }
+        if step_ms > 0 && i < n {
+            sleep_ms(step_ms.min(50));
+        }
+    }
+    Ok(())
+}
+
 pub fn button(b: Button, up: bool) -> R<()> {
     send(&[mouse_input(0, 0, 0, b.flags(up))])?;
     let mut held = HELD_BUTTONS.lock().unwrap();
@@ -162,6 +187,22 @@ fn key_input(vk: u16, up: bool) -> INPUT {
     INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(vk), wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: MARK } },
+    }
+}
+
+/// Hardware scan-code keyboard event (KEYEVENTF_SCANCODE) required by DirectInput / DirectX / 3D games.
+pub fn key_scancode_input(vk: u16, up: bool) -> INPUT {
+    let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as u16;
+    let mut flags = KEYEVENTF_SCANCODE;
+    if up {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    if extended(vk) {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(0), wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: MARK } },
     }
 }
 
@@ -307,6 +348,50 @@ pub fn key(vk: u16, up: bool) -> R<()> {
     Ok(())
 }
 
+pub fn key_scancode(vk: u16, up: bool) -> R<()> {
+    send(&[key_scancode_input(vk, up)])?;
+    let mut held = HELD_SCANCODES.lock().unwrap();
+    if up {
+        held.retain(|k| *k != vk);
+    } else if !held.contains(&vk) {
+        held.push(vk);
+    }
+    Ok(())
+}
+
+/// Hold one or more game keys simultaneously (e.g. W+Shift+Space) for `hold_ms`, checking owner takeover
+/// every 15 ms and always releasing every held key cleanly even if interrupted.
+pub fn hold_keys(keys: &[u16], hold_ms: u64, scancode: bool, check: &dyn Fn() -> R<()>) -> R<()> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    for &k in keys {
+        if scancode {
+            key_scancode(k, false)?;
+        } else {
+            key(k, false)?;
+        }
+    }
+    let started = std::time::Instant::now();
+    let target = hold_ms.clamp(15, 10_000);
+    let mut err: Option<String> = None;
+    while (started.elapsed().as_millis() as u64) < target {
+        if let Err(e) = check() {
+            err = Some(e);
+            break;
+        }
+        let rem = target.saturating_sub(started.elapsed().as_millis() as u64);
+        sleep_ms(rem.min(15));
+    }
+    for &k in keys.iter().rev() {
+        let _ = if scancode { key_scancode(k, true) } else { key(k, true) };
+    }
+    if let Some(e) = err {
+        return Err(e);
+    }
+    Ok(())
+}
+
 pub fn press_chord(keys: &[u16]) -> R<()> {
     let mut inputs: Vec<INPUT> = keys.iter().map(|&k| key_input(k, false)).collect();
     inputs.extend(keys.iter().rev().map(|&k| key_input(k, true)));
@@ -359,6 +444,10 @@ pub fn release_all() {
     for k in keys.into_iter().rev() {
         let _ = send(&[key_input(k, true)]);
     }
+    let sc_keys: Vec<u16> = std::mem::take(&mut *HELD_SCANCODES.lock().unwrap());
+    for k in sc_keys.into_iter().rev() {
+        let _ = send(&[key_scancode_input(k, true)]);
+    }
     let buttons: Vec<Button> = std::mem::take(&mut *HELD_BUTTONS.lock().unwrap());
     for b in buttons {
         let _ = send(&[mouse_input(0, 0, 0, b.flags(true))]);
@@ -381,5 +470,19 @@ mod tests {
         let plus = parse_chord("ctrl++").unwrap();
         assert_eq!(plus[0], 0x11);
         assert!(plus.len() >= 2);
+    }
+
+    #[test]
+    fn scancode_encoding_sets_hardware_flags() {
+        let down = key_scancode_input(0x57, false); // 'W'
+        let up = key_scancode_input(0x57, true);
+        unsafe {
+            assert_eq!(down.Anonymous.ki.wVk, VIRTUAL_KEY(0));
+            assert_ne!(down.Anonymous.ki.wScan, 0);
+            assert!(down.Anonymous.ki.dwFlags.contains(KEYEVENTF_SCANCODE));
+            assert!(!down.Anonymous.ki.dwFlags.contains(KEYEVENTF_KEYUP));
+            assert!(up.Anonymous.ki.dwFlags.contains(KEYEVENTF_SCANCODE));
+            assert!(up.Anonymous.ki.dwFlags.contains(KEYEVENTF_KEYUP));
+        }
     }
 }
