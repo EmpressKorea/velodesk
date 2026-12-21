@@ -29,3 +29,7 @@ Welcome! VeloDesk is designed so **anyone** — from beginners adding a new AI p
 - Never commit API keys, personal file paths, or credentials.
 - Keep `cpp/velo_vision.cpp` freestanding C++20 with `extern "C"` ABI (compiles cleanly on both MSVC and Clang/GCC).
 - Add a unit test for every bug fix or new capability.
+
+## Licensing & Contributor Grant
+
+VeloDesk is dual-licensed under **GNU AGPL-3.0** (free for personal, research, and open-source use) and a **Commercial License** for proprietary/closed-source commercial distribution (see [COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md)). By opening a Pull Request, you agree that your contribution may be distributed under both the AGPL-3.0 license and VeloDesk's Commercial License.

@@ -3,13 +3,19 @@
 **Ultra-fast Rust + C++20 AVX2 SIMD AI Desktop Engine, Multi-AI Concurrent Router & Skydive-class Floating Command Bar for Windows.**
 
 [![CI](https://github.com/EmpressKorea/velodesk/actions/workflows/ci.yml/badge.svg)](https://github.com/EmpressKorea/velodesk/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![License: AGPL v3 + Commercial](https://img.shields.io/badge/License-AGPL%20v3%20%2B%20Commercial-blue.svg)](COMMERCIAL-LICENSE.md)
 [![Rust](https://img.shields.io/badge/Core-Rust%20%2B%20C%2B%2B20%20AVX2-orange.svg)](#architecture)
-[![MCP](https://img.shields.io/badge/MCP%202.0-16%20Native%20Tools-10B981.svg)](#mcp-server)
+[![MCP](https://img.shields.io/badge/MCP%202.0-20%20Native%20Tools-10B981.svg)](#mcp-server)
 
-> **Why VeloDesk?** OpenAI Skydive proved how magical a floating AI command bar feels — but it is closed-source, locked to one vendor, and lacks native vision diffing, offline visual matching, deterministic workflows, and local AI routing.  
-> **VeloDesk** is a 100% open-source, bare-metal **Rust + C++20 SIMD** alternative that anyone can connect to **any AI** (OpenAI, Gemini, Claude, Groq, DeepSeek, OpenRouter, Ollama, LM Studio, or Custom URL) in 10 seconds — and even **race or compare multiple AIs simultaneously**.
+> **Why VeloDesk?** OpenAI Skydive proved how magical a floating AI command bar feels — but it is closed-source, locked to one vendor, and lacks native vision diffing, offline visual matching, real-time game reflex vision, streaming native voice, and local AI routing.  
+> **VeloDesk v2.1** is a bare-metal **Rust + C++20 AVX2** Windows AI operator that anyone can connect to **any AI** (OpenAI, Gemini, Claude, Groq, DeepSeek, OpenRouter, Ollama, LM Studio, or Custom URL) in 10 seconds — **race or compare multiple AIs simultaneously**, talk hands-free with **`Alt+V`**, and even **play 60FPS games & run automated Game QA** with sub-millisecond C++20 vision!
 
+<p align="center">
+  <img src="docs/assets/velodesk-demo.gif" width="640" alt="VeloDesk v2.1 Live C++20 AVX2 60FPS Reflex Game Arena Demo (100% Hit Accuracy)" />
+</p>
+<p align="center">
+  <sub>Real unedited capture: VeloDesk C++20 AVX2 Reflex Brain (0.75 ms vision) scoring 100% accuracy on moving targets + DirectInput hazard dodges.</sub>
+</p>
 <p align="center">
   <img src="docs/assets/pill-dark.png" width="540" alt="VeloDesk Floating Command Bar" />
 </p>
@@ -36,7 +42,10 @@
 | **Deterministic Zero-LLM Flows (`.veloflow.json`)** | ❌ | ✅ Native macro replay at bare-metal speed (`0` tokens) |
 | **Hardware Takeover Guard & Safety** | Basic | ✅ Low-level hook stops immediately on human mouse/key + password box refusal |
 | **Click-Outside Auto-Close + Pin** | Partial | ✅ Click outside floating widget closes chat cleanly (with Pin toggle) |
-| **MCP 2.0 Server** | ❌ | ✅ **16 native tools** for Claude Code, Cursor, Windsurf, Codex, Antigravity |
+| **C++20 Game Color-Blob & Motion Tracker** | ❌ | ✅ **0.75 ms** target blobs · **0.85 ms** moving centroid + freeze QA |
+| **Dual-Brain Game Mode & 3D Input** | ❌ | ✅ Sub-15ms C++20 Reflex + VLM Strategy · 3D `move_rel` + DirectInput scancodes |
+| **One-Key Studio Voice (`Alt+V`)** | Cloud-only | ✅ Gapless sentence streaming (Local CUDA Qwen3-TTS / Free Edge Neural) + instant barge-in |
+| **MCP 2.0 Server** | ❌ | ✅ **20 native tools** for Claude Code, Cursor, Windsurf, Codex, Antigravity |
 
 ---
 
@@ -48,6 +57,8 @@ Measured live on Windows 11 (`1920×1080` → `1280×720`, `velodesk-cpp20-visio
 |---|---|---|
 | **64-bit Perceptual `dHash64`** | C++20 Native | **0.01 ms** |
 | **510-Tile Frame Diff + Dirty Rects** | C++20 AVX2 SIMD | **0.33 – 1.15 ms** |
+| **Game Color-Blob Target Detector (1080p)** | C++20 Native | **0.75 ms** |
+| **Game Motion Centroid & Freeze Tracker** | C++20 Native | **0.85 ms** |
 | **Luminance / Contrast / Edge Stats** | C++20 Native | **0.31 – 0.64 ms** |
 | **Fused BGRA→RGB + Bilinear Downscale** | C++20 Fixed-Point | **3.63 – 5.07 ms** |
 | **Full-Screen `48×48` Template Match (NCC=1.0)** | C++20 Pyramid+NCC | **4.51 – 15.65 ms** |
@@ -139,7 +150,9 @@ velodesk annotate '[{"kind":"circle","target":"Save","text":"Click here"}]'
 - **초고속 Rust + C++20 AVX2 엔진**: 화면 캡처·리사이즈·64×64 타일 Diff(0.3ms)·오프라인 이미지 매칭(4~15ms)·로컬 데몬(11ms)을 네이티브로 실행합니다.
 - **초보자도 10초 만에 어느 AI나 연결**: `AI 연결` 탭에서 OpenAI, Gemini, Claude, Groq, DeepSeek, OpenRouter, Ollama/LM Studio(로컬 무료 AI)를 원클릭으로 연결·테스트할 수 있습니다.
 - **여러 AI 동시 라우팅**: `⚡ 스마트 자동 폴백`, `🏁 동시 레이스(제일 빠른 AI 즉시 채택)`, `🔀 동시 비교(여러 AI 답변 한 화면 비교)`를 지원합니다.
-- **편리한 위젯 UX**: 떠 있는 바깥 화면을 클릭하면 대화창이 자동으로 깔끔하게 닫히며(`고정` 버튼으로 유지 가능), `Ctrl+Alt+Space`(호출), `Ctrl+Alt+V`(실시간 음성), `Esc ×2`(즉시 중지) 단축키를 지원합니다.
+- **원터치 스튜디오 음성 대화 (`Alt+V`)**: 어느 화면에서든 `Alt+V` 한 번으로 연속 음성 대화가 바로 시작되며, 문장 단위 스트리밍 합성(로컬 CUDA Qwen3-TTS / 무료 Edge Neural)과 즉시 끼어들기(Barge-in)를 지원합니다.
+- **이중 뇌 게임 모드 & 자동 게임 QA (`/game`, `/qa`, `/arena`)**: C++20 AVX2 반사신경(0.75ms 타겟 탐지, 0.85ms 모션 추적, 3D 상대 마우스 & DirectInput 스캔코드) + VLM 전략 뇌가 실시간으로 게임을 플레이하고 프리징·블랙스크린·섬광 버그를 자동 탐지합니다.
+- **편리한 위젯 UX**: 떠 있는 바깥 화면을 클릭하면 대화창이 자동으로 깔끔하게 닫히며(`고정` 버튼으로 유지 가능), `Alt+V`(바로 대화), `Ctrl+Alt+Space`(호출), `Esc ×2`(즉시 중지) 단축키를 지원합니다.
 
 ---
 
@@ -148,6 +161,8 @@ velodesk annotate '[{"kind":"circle","target":"Save","text":"Click here"}]'
 Contributions are **warmly welcomed**! You don't need to touch Rust/C++ to contribute — adding a new AI provider preset, a `.veloflow.json` automation flow, a fast-path shortcut, or UI polish takes minutes.  
 See [CONTRIBUTING.md](CONTRIBUTING.md) to get started with Fork → PR → Automated CI!
 
-## 📄 License
+## 📄 License (Dual License: AGPL-3.0 + Commercial)
 
-[MIT License](LICENSE) — free for personal and commercial use.
+VeloDesk is **dual-licensed**:
+- **Open-Source (Free)**: [GNU AGPL v3.0](LICENSE) — 100% free for personal use, research, open-source projects, and PR contributors (derivative works / hosted services must remain open-source under AGPL-3.0).
+- **Commercial / Closed-Source**: Requires a [VeloDesk Commercial License](COMMERCIAL-LICENSE.md) from EmpressKorea if you embed or redistribute VeloDesk in a proprietary commercial product or SaaS without releasing source under AGPL-3.0.
