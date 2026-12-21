@@ -256,6 +256,13 @@ def parse_fast_intent(text: str, mode: str = "act") -> Optional[dict]:
     if is_stop_phrase(clean):
         return {"kind": "stop_conversation", "label": "대화 종료"}
 
+    if re.search(r"^(?:이전|앞|먼저|전에|중복|겹친|두\s*개).*(?:유튜브|유투브|곡|노래|음악|영상|거|탭).*(?:닫아|꺼|끄|종료|없애)", clean) or re.search(
+        r"^(?:이전\s*거|이전거|이전\s*탭|앞에\s*거)\s*(?:닫아줘|닫아|꺼줘|꺼|종료해줘|끄기|끄자)[\s.!?]*$", clean
+    ):
+        return {"kind": "youtube_close_prev", "label": "이전 유튜브 탭 닫기"}
+    if re.search(r"^(?:유튜브|유투브|음악|노래|배경음악|bgm)\s*(?:다\s*|전부\s*)?(?:꺼줘|꺼|닫아줘|닫아|종료해줘|종료|멈춰줘)[\s.!?]*$", clean, re.I):
+        return {"kind": "youtube_close_all", "label": "유튜브 음악 닫기"}
+
     # Never hijack compound multi-step instructions
     if any(h in low for h in MULTI_STEP_HINTS):
         return None
@@ -467,18 +474,33 @@ def execute_fast_intent(intent: dict, on_screenshot: Optional[Callable[[str], No
             return True, f"`{intent['expr']}` = **{ans}**", "ai"
         return False, "수식을 계산할 수 없습니다.", "error"
 
+    if kind == "youtube_close_prev":
+        import browser_tabs
+        res = browser_tabs.close_youtube_tabs(mode="previous")
+        if res["closed_count"] > 0:
+            return True, f"이전 유튜브 탭({', '.join(res['closed_titles'][:2])[:45]})을 닫고 현재 곡만 남겼어요.", "ai"
+        return True, "닫을 이전 유튜브 탭이 없어요.", "ai"
+
+    if kind == "youtube_close_all":
+        import browser_tabs
+        res = browser_tabs.close_youtube_tabs(mode="all")
+        if res["closed_count"] > 0:
+            return True, f"열려 있던 유튜브 음악 탭 {res['closed_count']}개를 모두 닫았어요.", "ai"
+        return True, "열려 있는 유튜브 탭이 없어요.", "ai"
+
     if kind == "youtube_play":
+        import browser_tabs
         import velodesk_engine
         q = intent["query"]
         lang = "ko" if re.search(r"[가-힣]", q) else "en"
         vids = velodesk_engine.search_youtube(q, recent="any", lang=lang, limit=5)
         if vids:
             top = vids[0]
-            webbrowser.open_new_tab(top["url"])
+            browser_tabs.replace_or_open_youtube(top["url"])
             meta = " · ".join(x for x in (top.get("channel"), top.get("views"), top.get("duration")) if x)
-            return True, f"**{top['title']}** ({meta}) 영상을 Chrome 새 탭에서 바로 재생했습니다.", "ai"
+            return True, f"**{top['title']}** ({meta}) 기존 유튜브 탭에서 바로 교체 재생했습니다.", "ai"
         enc = urllib.parse.quote_plus(q)
-        webbrowser.open_new_tab(f"https://www.youtube.com/results?search_query={enc}")
+        browser_tabs.replace_or_open_youtube(f"https://www.youtube.com/results?search_query={enc}")
         return True, f"YouTube에서 '{q}' 검색 결과를 열었습니다.", "step"
 
     return False, "지원하지 않는 즉시 동작", "error"
