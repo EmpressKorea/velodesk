@@ -50,17 +50,31 @@ _SND_MEMORY = 0x0004
 LOCAL_TTS_PORT = int(os.environ.get("VELODESK_TTS_PORT", "47832"))
 LOCAL_TTS_URL = os.environ.get("VELODESK_TTS_URL", f"http://127.0.0.1:{LOCAL_TTS_PORT}").rstrip("/")
 AUDIOCPP_SERVER = Path(os.environ.get("VELODESK_AUDIOCPP_SERVER", ""))
+QWEN3_VOICEDESIGN_MODEL = Path(os.environ.get("VELODESK_QWEN3_VOICEDESIGN_GGUF", ""))
 QWEN3_MODEL = Path(os.environ.get("VELODESK_QWEN3_TTS_GGUF", ""))
+BUTLER_INSTRUCT = os.environ.get(
+    "VELODESK_BUTLER_INSTRUCT",
+    "Calm, intelligent, mature Korean male butler in his late 40s with a deep, warm, trustworthy baritone voice. Clear, composed, polite diction at a natural steady pace.",
+)
 
 # Voice presets selectable in Settings (or VELODESK_VOICE_ENGINE env var)
 VOICE_ENGINES = [
-    ("auto", "자동 최고음질 (로컬 Qwen3-TTS Sohee → Edge SunHi)"),
-    ("qwen3_local", "로컬 스튜디오 Qwen3-TTS 1.7B (Sohee · RTX GPU · 무료)"),
-    ("edge_sunhi", "Edge 뉴럴 선희 (ko-KR-SunHiNeural · 여성 · 무료)"),
-    ("edge_hyunsu", "Edge 뉴럴 현수 (ko-KR-HyunsuMultilingualNeural · 남성 · 무료)"),
-    ("edge_injoon", "Edge 뉴럴 인준 (ko-KR-InJoonNeural · 아나운서 남성 · 무료)"),
+    ("auto", "자동 최고음질 (중후한 스마트 집사 Qwen3-TTS → Edge 중저음 인준)"),
+    ("qwen3_butler", "로컬 스튜디오 스마트 집사 (중후한 40~50대 남성 · Qwen3-TTS · 무료)"),
+    ("edge_butler", "Edge 중후한 집사 (인준 중저음 튜닝 · GPU 불필요 · 무료)"),
+    ("edge_hyunsu", "Edge 뉴럴 현수 (부드러운 남성 · 무료)"),
+    ("edge_sunhi", "Edge 뉴럴 선희 (여성 · 무료)"),
     ("openai", "OpenAI Neural TTS (gpt-4o-mini-tts · API 키)"),
     ("sapi", "Windows 오프라인 기본 음성 (SAPI5 UTF-8)"),
+]
+
+
+VOICE_SPEEDS = [
+    (1.00, "1.0x 느긋함"),
+    (1.08, "1.08x 약간 빠름"),
+    (1.12, "1.12x 자연·추천"),
+    (1.18, "1.18x 빠름"),
+    (1.25, "1.25x 매우 빠름"),
 ]
 
 
@@ -153,6 +167,72 @@ def _mp3_to_wav_ram(mp3_bytes: bytes) -> Optional[bytes]:
     return None
 
 
+def _tempo_and_trim_wav(wav_bytes: bytes, speed: float = 1.12) -> bytes:
+    """Pitch-preserving time-scale speedup (PyAV atempo) + tight leading/trailing silence trim (~30ms in RAM).
+    Eliminates sluggish pacing and awkward dead air between streamed sentences without altering vocal pitch."""
+    if not wav_bytes or len(wav_bytes) < 512:
+        return wav_bytes
+    spd = max(0.75, min(1.50, float(speed or 1.12)))
+    try:
+        import av
+        import numpy as np
+
+        ic = av.open(io.BytesIO(wav_bytes), format="wav")
+        stream = ic.streams.audio[0]
+        sr = int(stream.rate or 24000)
+
+        if abs(spd - 1.0) >= 0.02:
+            g = av.filter.Graph()
+            abuf = g.add_abuffer(template=stream)
+            atempo = g.add("atempo", f"{spd:.2f}")
+            asink = g.add("abuffersink")
+            abuf.link_to(atempo)
+            atempo.link_to(asink)
+            g.configure()
+            resampler = av.AudioResampler(format="s16", layout="mono", rate=sr)
+            pcm = bytearray()
+            for frame in ic.decode(audio=0):
+                abuf.push(frame)
+                while True:
+                    try:
+                        f = asink.pull()
+                    except Exception:
+                        break
+                    for rf in resampler.resample(f):
+                        pcm.extend(bytes(rf.planes[0]))
+            abuf.push(None)
+            while True:
+                try:
+                    f = asink.pull()
+                except Exception:
+                    break
+                for rf in resampler.resample(f):
+                    pcm.extend(bytes(rf.planes[0]))
+        else:
+            resampler = av.AudioResampler(format="s16", layout="mono", rate=sr)
+            pcm = bytearray()
+            for frame in ic.decode(audio=0):
+                for rf in resampler.resample(frame):
+                    pcm.extend(bytes(rf.planes[0]))
+
+        if not pcm:
+            return wav_bytes
+        arr = np.frombuffer(bytes(pcm), dtype=np.int16)
+        nz = np.where(np.abs(arr) > 300)[0]
+        if nz.size:
+            pad = int(0.035 * sr)
+            arr = arr[max(0, int(nz[0]) - pad) : min(arr.size, int(nz[-1]) + pad)]
+        out = io.BytesIO()
+        with wave.open(out, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes(arr.tobytes())
+        return out.getvalue()
+    except Exception:
+        return wav_bytes
+
+
 def _wav_duration_s(wav_bytes: bytes) -> float:
     try:
         with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
@@ -162,15 +242,28 @@ def _wav_duration_s(wav_bytes: bytes) -> float:
 
 
 class LocalQwen3TTSManager:
-    """Manages persistent local CUDA `audiocpp_server.exe` (Qwen3-TTS 1.7B CustomVoice Sohee)
-    with automatic 120s idle VRAM unload and on-demand eviction before ComfyUI/sd-cli jobs."""
+    """Manages persistent local CUDA `audiocpp_server.exe` (Qwen3-TTS 1.7B VoiceDesign Mature Butler
+    or CustomVoice fallback) with automatic 120s idle VRAM unload."""
 
     _lock = threading.Lock()
-    _booting = False
+    _active_model_id = "qwen3-butler"
 
     @classmethod
     def is_available(cls) -> bool:
-        return bool(str(AUDIOCPP_SERVER).strip()) and bool(str(QWEN3_MODEL).strip()) and AUDIOCPP_SERVER.is_file() and QWEN3_MODEL.is_file()
+        return bool(str(AUDIOCPP_SERVER).strip()) and AUDIOCPP_SERVER.is_file() and ((bool(str(QWEN3_VOICEDESIGN_MODEL).strip()) and QWEN3_VOICEDESIGN_MODEL.is_file()) or (bool(str(QWEN3_MODEL).strip()) and QWEN3_MODEL.is_file()))
+
+    @classmethod
+    def active_model_id(cls) -> str:
+        try:
+            import httpx
+            r = httpx.get(f"{LOCAL_TTS_URL}/v1/models", timeout=0.6)
+            if r.status_code == 200:
+                data = r.json().get("data") or []
+                if data:
+                    cls._active_model_id = str(data[0].get("id") or cls._active_model_id)
+        except Exception:
+            pass
+        return cls._active_model_id
 
     @classmethod
     def is_healthy(cls, timeout: float = 0.6) -> bool:
@@ -191,21 +284,42 @@ class LocalQwen3TTSManager:
             if cls.is_healthy(0.4):
                 return True
             try:
-                cmd = [
-                    str(AUDIOCPP_SERVER),
-                    "--host", "127.0.0.1",
-                    "--port", str(LOCAL_TTS_PORT),
-                    "--no-ui",
-                    "--backend", "cuda",
-                    "--idle-unload-ms", "120000",
-                    "--model", str(QWEN3_MODEL),
-                    "--family", "qwen3_tts",
-                    "--model-id", "qwen3-tts",
-                    "--task", "tts",
-                    "--mode", "streaming",
-                    "--request-option", "speaker=Sohee",
-                    "--request-option", "language=korean",
-                ]
+                use_vdes = QWEN3_VOICEDESIGN_MODEL.is_file()
+                if use_vdes:
+                    cls._active_model_id = "qwen3-butler"
+                    cmd = [
+                        str(AUDIOCPP_SERVER),
+                        "--host", "127.0.0.1",
+                        "--port", str(LOCAL_TTS_PORT),
+                        "--no-ui",
+                        "--backend", "cuda",
+                        "--idle-unload-ms", "120000",
+                        "--model", str(QWEN3_VOICEDESIGN_MODEL),
+                        "--family", "qwen3_tts",
+                        "--model-id", "qwen3-butler",
+                        "--task", "vdes",
+                        "--mode", "streaming",
+                        "--request-option", "language=korean",
+                        "--request-option", f"instruct={BUTLER_INSTRUCT}",
+                        "--request-option", "seed=42",
+                    ]
+                else:
+                    cls._active_model_id = "qwen3-tts"
+                    cmd = [
+                        str(AUDIOCPP_SERVER),
+                        "--host", "127.0.0.1",
+                        "--port", str(LOCAL_TTS_PORT),
+                        "--no-ui",
+                        "--backend", "cuda",
+                        "--idle-unload-ms", "120000",
+                        "--model", str(QWEN3_MODEL),
+                        "--family", "qwen3_tts",
+                        "--model-id", "qwen3-tts",
+                        "--task", "tts",
+                        "--mode", "streaming",
+                        "--request-option", "speaker=Sohee",
+                        "--request-option", "language=korean",
+                    ]
                 subprocess.Popen(
                     cmd,
                     stdin=subprocess.DEVNULL,
@@ -234,8 +348,9 @@ class LocalQwen3TTSManager:
 class StreamingVoiceSpeaker:
     """Gapless sentence-by-sentence streaming studio voice speaker with instant barge-in cancel."""
 
-    def __init__(self, preferred_engine: str = "auto") -> None:
+    def __init__(self, preferred_engine: str = "auto", speed: float = 1.12) -> None:
         self.preferred_engine = preferred_engine or os.environ.get("VELODESK_VOICE_ENGINE", "auto")
+        self.speed = max(0.8, min(1.5, float(speed or 1.12)))
         self._lock = threading.Lock()
         self._gen = 0  # increments on every stop()/new turn so old threads abort immediately
         self._cancel = threading.Event()
@@ -262,6 +377,9 @@ class StreamingVoiceSpeaker:
 
     def set_engine(self, engine_id: str) -> None:
         self.preferred_engine = engine_id or "auto"
+
+    def set_speed(self, speed: float) -> None:
+        self.speed = max(0.8, min(1.5, float(speed or 1.12)))
 
     def stop(self) -> None:
         with self._lock:
@@ -474,33 +592,33 @@ class StreamingVoiceSpeaker:
         # Explicit user selection first
         if pref == "sapi":
             return None, "sapi_utf8"
-        if pref == "edge_sunhi":
+        if pref in ("edge_butler", "edge_injoon"):
+            w = self._synth_edge(sentence, "ko-KR-InJoonNeural" if is_ko else "en-GB-RyanNeural", cancel_ev, pitch="-10Hz")
+            if w:
+                return w, "edge:butler-InJoon"
+        elif pref == "edge_sunhi":
             w = self._synth_edge(sentence, "ko-KR-SunHiNeural" if is_ko else "en-US-AvaMultilingualNeural", cancel_ev)
             if w:
                 return w, "edge:ko-KR-SunHiNeural"
         elif pref == "edge_hyunsu":
-            w = self._synth_edge(sentence, "ko-KR-HyunsuMultilingualNeural" if is_ko else "en-US-AndrewMultilingualNeural", cancel_ev)
+            w = self._synth_edge(sentence, "ko-KR-HyunsuMultilingualNeural" if is_ko else "en-US-AndrewMultilingualNeural", cancel_ev, pitch="-4Hz")
             if w:
                 return w, "edge:ko-KR-HyunsuMultilingualNeural"
-        elif pref == "edge_injoon":
-            w = self._synth_edge(sentence, "ko-KR-InJoonNeural" if is_ko else "en-US-AndrewMultilingualNeural", cancel_ev)
-            if w:
-                return w, "edge:ko-KR-InJoonNeural"
         elif pref == "openai":
             w = self._synth_openai(sentence, cancel_ev)
             if w:
                 return w, "openai:gpt-4o-mini-tts"
 
-        # Auto (and qwen3_local): Tier 1 Local CUDA Qwen3-TTS 1.7B CustomVoice (Sohee / Serena)
-        if pref in ("auto", "qwen3_local"):
+        # Auto (and qwen3_butler / qwen3_local): Tier 1 Local CUDA Qwen3-TTS Mature Smart Butler
+        if pref in ("auto", "qwen3_butler", "qwen3_local"):
             w = self._synth_qwen3_local(sentence, is_ko, cancel_ev)
             if w:
-                return w, f"qwen3_local:{'Sohee' if is_ko else 'Serena'}"
+                return w, f"qwen3_local:{LocalQwen3TTSManager.active_model_id()}"
 
-        # Tier 2: Free Native Korean Microsoft Edge Neural (zero foreign accent, zero GPU)
-        w = self._synth_edge(sentence, "ko-KR-SunHiNeural" if is_ko else "en-US-AvaMultilingualNeural", cancel_ev)
+        # Tier 2: Free Native Korean Mature Butler (Edge Neural InJoon deep baritone -10Hz, zero GPU)
+        w = self._synth_edge(sentence, "ko-KR-InJoonNeural" if is_ko else "en-GB-RyanNeural", cancel_ev, pitch="-10Hz")
         if w:
-            return w, "edge:ko-KR-SunHiNeural"
+            return w, "edge:butler-InJoon"
 
         # Tier 3: OpenAI Neural TTS fallback
         w = self._synth_openai(sentence, cancel_ev)
@@ -522,31 +640,31 @@ class StreamingVoiceSpeaker:
         if not LocalQwen3TTSManager.ensure_started(wait_s=4.5):
             return None
         try:
-            speaker = "Sohee" if is_ko else "Serena"
+            mid = LocalQwen3TTSManager.active_model_id()
+            body: dict = {"model": mid, "input": sentence, "response_format": "wav"}
+            if mid != "qwen3-butler":
+                body["voice"] = "Sohee" if is_ko else "Serena"
             r = self._get_http().post(
                 f"{LOCAL_TTS_URL}/v1/audio/speech",
-                json={
-                    "model": "qwen3-tts",
-                    "input": sentence,
-                    "voice": speaker,
-                    "response_format": "wav",
-                },
-                timeout=12.0,
+                json=body,
+                timeout=14.0,
             )
             if r.status_code == 200 and len(r.content) > 512 and not cancel_ev.is_set():
-                return r.content
+                return _tempo_and_trim_wav(r.content, speed=self.speed)
         except Exception:
             pass
         return None
 
-    def _synth_edge(self, sentence: str, voice: str, cancel_ev: threading.Event) -> Optional[bytes]:
+    def _synth_edge(self, sentence: str, voice: str, cancel_ev: threading.Event, pitch: str = "+0Hz") -> Optional[bytes]:
         if cancel_ev.is_set():
             return None
         try:
             import edge_tts
 
             async def _fetch() -> bytes:
-                comm = edge_tts.Communicate(sentence, voice, rate="+5%")
+                pct = int(round((self.speed - 1.0) * 100))
+                rate_str = f"+{pct}%" if pct >= 0 else f"{pct}%"
+                comm = edge_tts.Communicate(sentence, voice, rate=rate_str, pitch=pitch)
                 buf = bytearray()
                 async for ch in comm.stream():
                     if cancel_ev.is_set():
@@ -558,7 +676,8 @@ class StreamingVoiceSpeaker:
             mp3 = asyncio.run(_fetch())
             if not mp3 or cancel_ev.is_set():
                 return None
-            return _mp3_to_wav_ram(mp3)
+            wav = _mp3_to_wav_ram(mp3)
+            return _tempo_and_trim_wav(wav, speed=1.0) if wav else None
         except Exception:
             return None
 
@@ -591,13 +710,14 @@ class StreamingVoiceSpeaker:
                     "model": "gpt-4o-mini-tts",
                     "voice": "coral",
                     "input": sentence,
+                    "speed": round(self.speed, 2),
                     "response_format": "wav",
                     "instructions": "Speak naturally, warmly, and clearly like a native speaker.",
                 },
                 timeout=10.0,
             )
             if r.status_code == 200 and len(r.content) > 512 and not cancel_ev.is_set():
-                return r.content
+                return _tempo_and_trim_wav(r.content, speed=1.0)
         except Exception:
             pass
         return None
@@ -654,12 +774,13 @@ class StreamingVoiceSpeaker:
             return
         b64 = base64.b64encode(clean.encode("utf-8")).decode("ascii")
         voice_filter = "ko*" if _has_korean(clean) else "en*"
+        sapi_rate = max(-2, min(4, int(round((self.speed - 1.0) * 8))))
         ps = (
             "Add-Type -AssemblyName System.Speech; "
             "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
             f"$v = $s.GetInstalledVoices() | Where-Object {{ $_.VoiceInfo.Culture.Name -like '{voice_filter}' }} | Select-Object -First 1; "
             "if ($v) { $s.SelectVoice($v.VoiceInfo.Name) }; "
-            "$s.Rate = 0; "
+            f"$s.Rate = {sapi_rate}; "
             f"$txt = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{b64}')); "
             "if ($txt) { $s.Speak($txt) }; "
             "$s.Dispose();"
