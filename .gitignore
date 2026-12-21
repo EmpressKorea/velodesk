@@ -1,0 +1,16 @@
+core/target/
+bin/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.venv/
+venv/
+.pytest_cache/
+*.log
+*.old_*
+*.bak*
+providers.json
+desk-settings.json
+desk-history.json
+.env

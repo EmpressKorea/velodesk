@@ -1,0 +1,9 @@
+{
+  "name": "demo-notepad-greeting",
+  "description": "Zero-LLM deterministic native workflow: launches Notepad, waits for input readiness, types a greeting.",
+  "steps": [
+    { "do": "open notepad; wait window Notepad" },
+    { "act": [ { "action": "type", "text": "Hello from VeloDesk (Rust + C++20 SIMD)!\n" } ] },
+    { "wait_change": { "settle_ms": 250, "timeout_ms": 2000 } }
+  ]
+}

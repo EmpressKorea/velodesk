@@ -1,0 +1,75 @@
+"""Portable unit tests for VeloDesk Python components (CI-safe, no GUI display required)."""
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "app"))
+
+import fast_actions
+import multi_router
+
+
+def test_fast_actions_parser() -> None:
+    cases = [
+        ("크롬 열어줘", "launch_app"),
+        ("open notepad", "launch_app"),
+        ("유튜브 열어줘", "open_url"),
+        ("구글에서 Rust SIMD 검색해줘", "open_url"),
+        ("유투브에서 아이유 밤편지 틀어줘", "youtube_play"),
+        ("소리 키워줘", "volume"),
+        ("음소거 해줘", "volume"),
+        ("다음 곡 틀어줘", "media"),
+        ("창 왼쪽으로", "hotkey"),
+        ("창 오른쪽으로", "hotkey"),
+        ("창 최대화", "window"),
+        ("바탕화면 보여줘", "hotkey"),
+        ("지금 몇 시야?", "clock"),
+        ("오늘 날짜 알려줘", "date"),
+        ("= 12500 * 1.1", "calc"),
+        ("github.com", "open_url"),
+        ("저장 버튼 어디 있어?", "guide"),
+        ("그만", "stop_conversation"),
+    ]
+    for text, expected_kind in cases:
+        res = fast_actions.parse_fast_intent(text)
+        assert res is not None and res["kind"] == expected_kind, f"{text!r} -> {res}"
+
+    # Multi-step and curated semantic requests must defer to the AI router
+    for complex_q in [
+        "유투브에 최신 ai소식 영어로 된거 유명한거 하나 틀어줘",
+        "크롬 열어서 네이버 뉴스 요약해줘",
+        "Open Chrome and then fill out the form",
+    ]:
+        assert fast_actions.parse_fast_intent(complex_q) is None, f"Should defer: {complex_q!r}"
+
+    # Calculator accuracy
+    ok, msg, _ = fast_actions.execute_fast_intent({"kind": "calc", "expr": "(100 + 25) * 4", "label": "calc"})
+    assert ok and "500" in msg, (ok, msg)
+    print(f"PASS test_fast_actions_parser ({len(cases)} cases)")
+
+
+def test_multi_router_catalog_and_config() -> None:
+    ids = {p["id"] for p in multi_router.PROVIDER_CATALOG}
+    for required in ("openai", "gemini", "anthropic", "groq", "deepseek", "openrouter", "ollama", "lmstudio", "custom"):
+        assert required in ids, f"Missing provider {required}"
+    cfg = multi_router.load_providers_config()
+    assert cfg["route_mode"] in ("auto", "race", "parallel")
+    assert len(cfg["providers"]) == len(multi_router.PROVIDER_CATALOG)
+    print(f"PASS test_multi_router_catalog_and_config ({len(ids)} providers)")
+
+
+def test_flow_json_schema() -> None:
+    flow_path = ROOT / "flows" / "demo_notepad.veloflow.json"
+    data = json.loads(flow_path.read_text(encoding="utf-8"))
+    assert data.get("name") and isinstance(data.get("steps"), list) and len(data["steps"]) >= 1
+    print("PASS test_flow_json_schema")
+
+
+if __name__ == "__main__":
+    test_fast_actions_parser()
+    test_multi_router_catalog_and_config()
+    test_flow_json_schema()
+    print("ALL VELODESK TESTS PASSED")

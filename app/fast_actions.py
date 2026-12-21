@@ -1,0 +1,564 @@
+"""Skydive-grade Zero-Latency Fast-Path Actions, Desktop Context Snapshot, and Barge-In Voice TTS.
+
+Handles unmistakable single-step desktop/system/web/guide commands in 20-120 ms with 0 LLM latency,
+while passing any complex or multi-step request cleanly to the quota-aware AI agent.
+"""
+from __future__ import annotations
+
+import ast
+import ctypes
+import json
+import operator
+import os
+import re
+import subprocess
+import threading
+import time
+import urllib.parse
+import webbrowser
+from datetime import datetime
+from pathlib import Path
+from typing import Callable, Optional
+
+import shutil
+import win_native
+
+def find_velodesk_exe() -> Path:
+    env = os.environ.get("VELODESK_EXE", "").strip()
+    if env and Path(env).exists():
+        return Path(env)
+    here = Path(__file__).resolve().parent
+    for cand in (
+        here.parent / "bin" / "velodesk.exe",
+        here.parent / "core" / "target" / "release" / "velodesk.exe",
+        here / "velodesk.exe",
+    ):
+        if cand.exists():
+            return cand
+    found = shutil.which("velodesk")
+    return Path(found) if found else (here.parent / "core" / "target" / "release" / "velodesk.exe")
+
+VELODESK_EXE = find_velodesk_exe()
+CREATE_NO_WINDOW = 0x08000000
+
+# Win32 virtual keys for instant media / volume controls
+VK_VOLUME_MUTE = 0xAD
+VK_VOLUME_DOWN = 0xAE
+VK_VOLUME_UP = 0xAF
+VK_MEDIA_NEXT_TRACK = 0xB0
+VK_MEDIA_PREV_TRACK = 0xB1
+VK_MEDIA_PLAY_PAUSE = 0xB3
+KEYEVENTF_KEYUP = 0x0002
+
+# Map common Korean/English app nicknames to opensky launch targets
+APP_ALIASES: dict[str, str] = {
+    "크롬": "chrome",
+    "크룸": "chrome",
+    "구글 크롬": "chrome",
+    "chrome": "chrome",
+    "엣지": "msedge",
+    "에지": "msedge",
+    "edge": "msedge",
+    "메모장": "메모장",
+    "노트패드": "메모장",
+    "notepad": "notepad",
+    "노트패드++": "notepad++",
+    "notepad++": "notepad++",
+    "계산기": "계산기",
+    "calculator": "calc",
+    "calc": "calc",
+    "탐색기": "explorer",
+    "파일 탐색기": "explorer",
+    "폴더": "explorer",
+    "explorer": "explorer",
+    "그림판": "mspaint",
+    "paint": "mspaint",
+    "터미널": "wt",
+    "파워셸": "wt",
+    "파워쉘": "wt",
+    "terminal": "wt",
+    "cmd": "cmd",
+    "텔레그램": "telegram",
+    "telegram": "telegram",
+    "카카오톡": "kakaotalk",
+    "카톡": "kakaotalk",
+    "디스코드": "discord",
+    "discord": "discord",
+    "슬랙": "slack",
+    "slack": "slack",
+    "노션": "notion",
+    "notion": "notion",
+    "스포티파이": "spotify",
+    "spotify": "spotify",
+    "vscode": "code",
+    "vs code": "code",
+    "비주얼 스튜디오 코드": "code",
+    "엑셀": "excel",
+    "excel": "excel",
+    "워드": "winword",
+    "word": "winword",
+    "파워포인트": "powerpnt",
+    "설정": "ms-settings:",
+    "윈도우 설정": "ms-settings:",
+    "작업 관리자": "taskmgr",
+    "작업관리자": "taskmgr",
+    "캡처 도구": "snippingtool",
+}
+
+SITE_ALIASES: dict[str, tuple[str, str]] = {
+    "유튜브": ("YouTube", "https://www.youtube.com"),
+    "유투브": ("YouTube", "https://www.youtube.com"),
+    "youtube": ("YouTube", "https://www.youtube.com"),
+    "네이버": ("Naver", "https://www.naver.com"),
+    "naver": ("Naver", "https://www.naver.com"),
+    "구글": ("Google", "https://www.google.com"),
+    "google": ("Google", "https://www.google.com"),
+    "지메일": ("Gmail", "https://mail.google.com"),
+    "gmail": ("Gmail", "https://mail.google.com"),
+    "챗지피티": ("ChatGPT", "https://chatgpt.com"),
+    "chatgpt": ("ChatGPT", "https://chatgpt.com"),
+    "클로드": ("Claude", "https://claude.ai"),
+    "제미나이": ("Gemini", "https://gemini.google.com"),
+    "깃허브": ("GitHub", "https://github.com"),
+    "github": ("GitHub", "https://github.com"),
+    "넷플릭스": ("Netflix", "https://www.netflix.com"),
+    "넷플": ("Netflix", "https://www.netflix.com"),
+    "netflix": ("Netflix", "https://www.netflix.com"),
+}
+
+# Semantic qualifiers on YouTube play requests that benefit from AI curation (Skydive Turbo ~1.5s)
+YT_CURATION_HINTS = (
+    "최신", "최근", "오늘", "유명한", "인기", "추천", "영어로", "영어", "뉴스", "소식",
+    "하나", "아무거나", "재밌는", "좋은", "latest", "recent", "popular", "famous", "trending", "recommend",
+)
+
+DOMAIN_RE = re.compile(
+    r"^(?:https?://)?(?:www\.)?[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z]{2,12})+(?:/\S*)?$",
+    re.I,
+)
+
+
+STOP_CONVERSATION_RE = re.compile(
+    r"^(?:그만|그만해|멈춰|중지|종료|대화\s*종료|대화\s*그만|취소|꺼져|닫아|stop|cancel|bye|exit)[\s.!?]*$",
+    re.I,
+)
+
+# Multi-step connectors — if present, let the full AI agent plan instead of fast-pathing!
+MULTI_STEP_HINTS = (
+    "하고", "해서", "한 다음", "후에", "그리고", "다음에", "찾아서", "눌러서",
+    "작성해", "보내줘", "정리해", "비교해", "분석해", "수정해", "만들어",
+    "and then", "after that", "then ", "fill ", "submit ",
+)
+
+
+def _tap_vk(vk: int, repeat: int = 1) -> None:
+    u32 = ctypes.windll.user32
+    for _ in range(max(1, repeat)):
+        u32.keybd_event(vk, 0, 0, 0)
+        u32.keybd_event(vk, 0, KEYEVENTF_KEYUP, 0)
+
+
+def _run_opensky_quick(args: list[str], timeout: int = 20) -> tuple[int, str, str]:
+    env = os.environ.copy()
+    env["VELODESK_CALLER"] = "velodesk:fast"
+    env["VELODESK_FAST"] = "1"
+    p = subprocess.run(
+        [str(VELODESK_EXE), *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        env=env,
+        creationflags=CREATE_NO_WINDOW,
+    )
+    return p.returncode, p.stdout.strip(), p.stderr.strip()
+
+
+def is_stop_phrase(text: str) -> bool:
+    return bool(STOP_CONVERSATION_RE.match((text or "").strip()))
+
+
+def _safe_calc(expr: str) -> Optional[str]:
+    """Safe AST arithmetic evaluator for instant calculator queries (0 ms)."""
+    s = (expr or "").strip().replace(",", "").replace("×", "*").replace("÷", "/").replace("^", "**")
+    if not s or len(s) > 64 or not re.fullmatch(r"[\d\s+\-*/().%]+", s):
+        return None
+    ops = {
+        ast.Add: operator.add,
+        ast.Sub: operator.sub,
+        ast.Mult: operator.mul,
+        ast.Div: operator.truediv,
+        ast.Mod: operator.mod,
+        ast.Pow: operator.pow,
+        ast.USub: operator.neg,
+        ast.UAdd: operator.pos,
+    }
+
+    def _eval(node: ast.AST) -> float:
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+            return float(node.value)
+        if isinstance(node, ast.BinOp) and type(node.op) in ops:
+            if isinstance(node.op, ast.Pow):
+                right = _eval(node.right)
+                if abs(right) > 100:
+                    raise ValueError("exponent too large")
+                return ops[type(node.op)](_eval(node.left), right)
+            return ops[type(node.op)](_eval(node.left), _eval(node.right))
+        if isinstance(node, ast.UnaryOp) and type(node.op) in ops:
+            return ops[type(node.op)](_eval(node.operand))
+        raise ValueError("unsupported")
+
+    try:
+        tree = ast.parse(s, mode="eval")
+        val = _eval(tree.body)
+        if val == int(val) and abs(val) < 1e15:
+            return f"{int(val):,}"
+        return f"{val:,.4f}".rstrip("0").rstrip(".")
+    except Exception:
+        return None
+
+
+def capture_desktop_context(max_windows: int = 6) -> str:
+    """Ultra-fast (~2 ms) active-window & desktop context via Win32 ctypes (falls back to opensky.exe)."""
+    try:
+        wins = win_native.list_windows_fast(max_windows=max_windows + 2)
+        if not wins:
+            rc, out, _ = _run_opensky_quick(["windows"], timeout=5)
+            if rc == 0 and out:
+                wins = json.loads(out)
+        if not isinstance(wins, list) or not wins:
+            return ""
+        fg = next((w for w in wins if w.get("foreground")), None)
+        others = [
+            f"{w.get('title', '')} ({w.get('process', '')})"
+            for w in wins
+            if not w.get("foreground") and not w.get("minimized") and w.get("title")
+        ][:max_windows]
+        lines = []
+        if fg:
+            lines.append(f"현재 활성 창: {fg.get('title', '')} [{fg.get('process', '')}]")
+        if others:
+            lines.append("열린 창: " + " | ".join(others))
+        return "\n".join(lines)
+    except Exception:
+        return ""
+
+
+def parse_fast_intent(text: str, mode: str = "act") -> Optional[dict]:
+    """Pure, testable intent parser. Returns a structured fast action dict or None (defer to AI)."""
+    raw = (text or "").strip()
+    if not raw or len(raw) > 85:
+        return None
+    clean = re.sub(r"[.!?~]+$", "", raw).strip()
+    low = clean.lower()
+
+    if is_stop_phrase(clean):
+        return {"kind": "stop_conversation", "label": "대화 종료"}
+
+    # Never hijack compound multi-step instructions
+    if any(h in low for h in MULTI_STEP_HINTS):
+        return None
+
+    # 1. Instant Guide ("X 어디 있어", "X 표시해줘", "where is X")
+    m = re.match(r"^(.+?)\s*(?:어디\s*있(?:어|나요|니)?|어딨어|위치\s*(?:알려|보여)줘?|표시해\s*줘?|가르쳐\s*줘?)$", clean)
+    if m:
+        target = re.sub(r"(?:버튼|아이콘|메뉴|이|가|은|는)$", "", m.group(1).strip()).strip()
+        if 1 <= len(target) <= 30:
+            return {"kind": "guide", "target": target, "label": f"화면 안내 · {target}"}
+
+    # 2. Instant Volume / Media controls
+    if re.search(r"^(?:소리|볼륨|음량)\s*(?:키워|올려|크게|높여)(?:\s*(?:해줘|줘|주세요))?$|^volume\s*up$", low):
+        return {"kind": "volume", "dir": "up", "steps": 5, "label": "볼륨 올리기"}
+    if re.search(r"^(?:소리|볼륨|음량)\s*(?:줄여|낮춰|작게|내려)(?:\s*(?:해줘|줘|주세요))?$|^volume\s*down$", low):
+        return {"kind": "volume", "dir": "down", "steps": 5, "label": "볼륨 줄이기"}
+    if re.search(r"^(?:음소거|소리\s*꺼|볼륨\s*꺼|조용히|mute|unmute)(?:\s*(?:해줘|해|줘|주세요))?$", low):
+        return {"kind": "volume", "dir": "mute", "steps": 1, "label": "음소거 전환"}
+    if re.search(r"^(?:음악|영상|재생)\s*(?:멈춰|정지|일시정지|재생|틀어)(?:\s*(?:해줘|줘|주세요))?$|^(?:play|pause)\b$", low):
+        return {"kind": "media", "action": "play_pause", "label": "재생 / 일시정지"}
+    if re.search(r"^(?:다음\s*곡|다음\s*노래|next\s*track)(?:\s*(?:틀어줘|틀어|줘|주세요))?$", low):
+        return {"kind": "media", "action": "next", "label": "다음 곡"}
+    if re.search(r"^(?:이전\s*곡|이전\s*노래|prev(?:ious)?\s*track)(?:\s*(?:틀어줘|틀어|줘|주세요))?$", low):
+        return {"kind": "media", "action": "prev", "label": "이전 곡"}
+
+    # 3. Instant Window Controls & Tiling
+    if re.search(r"^(?:이\s*창|현재\s*창|창)?\s*(?:최대화|크게)(?:\s*(?:해줘|해|줘|주세요))?$|^maximize(?:\s+window)?$", low):
+        return {"kind": "window", "op": "maximize", "label": "창 최대화"}
+    if re.search(r"^(?:이\s*창|현재\s*창|창)?\s*(?:최소화|내려)(?:\s*(?:해줘|해|줘|주세요))?$|^minimize(?:\s+window)?$", low):
+        return {"kind": "window", "op": "minimize", "label": "창 최소화"}
+    if re.search(r"^(?:이\s*창|현재\s*창|창)?\s*(?:복원|원래대로)(?:\s*(?:해줘|해|줘|주세요))?$|^restore(?:\s+window)?$", low):
+        return {"kind": "window", "op": "restore", "label": "창 복원"}
+    if re.search(r"^(?:이\s*창|현재\s*창|창)?\s*(?:왼쪽으로|왼쪽\s*반|좌측\s*정렬)(?:\s*(?:해줘|해|줘|주세요))?$|^snap\s+left$", low):
+        return {"kind": "hotkey", "key": "win+left", "label": "창 왼쪽 정렬"}
+    if re.search(r"^(?:이\s*창|현재\s*창|창)?\s*(?:오른쪽으로|오른쪽\s*반|우측\s*정렬)(?:\s*(?:해줘|해|줘|주세요))?$|^snap\s+right$", low):
+        return {"kind": "hotkey", "key": "win+right", "label": "창 오른쪽 정렬"}
+    if re.search(r"^(?:이전\s*창|창\s*전환|다음\s*창)(?:\s*(?:해줘|해|줘|주세요))?$|^switch\s+window$", low):
+        return {"kind": "hotkey", "key": "alt+tab", "label": "창 전환"}
+    if re.search(r"^(?:이\s*창|현재\s*창|창)\s*(?:닫아|꺼)(?:\s*(?:줘|주세요))?$|^close\s+window$", low):
+        return {"kind": "window", "op": "close", "label": "창 닫기"}
+    if re.search(r"^(?:바탕화면|바탕\s*화면)(?:\s*(?:보여줘|가줘|열어줘|보기))?$|^show\s+desktop$", low):
+        return {"kind": "hotkey", "key": "win+d", "label": "바탕화면 보기"}
+    if re.search(r"^(?:화면\s*잠금|컴퓨터\s*잠금|잠금\s*화면|pc\s*잠가)(?:\s*(?:해줘|줘|주세요))?$|^lock\s*(?:screen|pc)?$", low):
+        return {"kind": "lock_pc", "label": "화면 잠금"}
+
+    # 3b. Instant Local Utilities (Clock / Date / Calculator / Direct Domain URL)
+    if re.search(r"^(?:지금\s*몇\s*시|현재\s*시간|몇\s*시야|시간\s*알려줘|what\s+time)", low):
+        return {"kind": "clock", "label": "현재 시각"}
+    if re.search(r"^(?:오늘\s*며칠|오늘\s*날짜|며칠이야|날짜\s*알려줘|what(?:'s| is)\s+the\s+date)", low):
+        return {"kind": "date", "label": "오늘 날짜"}
+    m_calc = re.match(r"^(?:=|계산(?:\s*해줘)?\s+)(.+)$", clean, re.I)
+    if m_calc:
+        expr = m_calc.group(1).strip()
+        if _safe_calc(expr) is not None:
+            return {"kind": "calc", "expr": expr, "label": f"계산 · {expr}"}
+    elif re.fullmatch(r"[\d,.]+\s*[+\-*/×÷^%]\s*[\d,.\s+\-*/×÷^%()]+", clean) and _safe_calc(clean) is not None:
+        return {"kind": "calc", "expr": clean, "label": f"계산 · {clean}"}
+    if DOMAIN_RE.match(clean) and " " not in clean:
+        full_url = clean if clean.lower().startswith(("http://", "https://")) else f"https://{clean}"
+        return {"kind": "open_url", "url": full_url, "use_mesh": (mode == "mesh"), "label": f"열기 · {clean}"}
+
+    # 4. Instant Screenshot / OCR / Clipboard
+    if re.search(r"^(?:화면\s*캡처|스크린샷|화면\s*찍어|캡처)(?:\s*(?:해줘|찍어줘|해|줘|주세요))?$|^screenshot$", low):
+        return {"kind": "screenshot", "label": "화면 캡처"}
+    if re.search(r"^(?:화면\s*글자|화면\s*텍스트|화면)\s*(?:읽어|추출)(?:\s*(?:해줘|줘|주세요))?$|^ocr$", low):
+        return {"kind": "ocr", "label": "화면 글자 읽기"}
+    if re.search(r"^(?:클립보드|복사한\s*(?:거|것|내용))\s*(?:읽어|보여|알려)(?:\s*(?:줘|주세요))?$", low):
+        return {"kind": "clipboard_get", "label": "클립보드 읽기"}
+
+
+    # 6. Instant Web Search ("구글에서 X 검색해줘", "네이버에서 X 검색", "유튜브에서 X 찾아줘")
+    m = re.match(r"^(구글|네이버|유튜브|유투브|google|naver|youtube)(?:에서|에)?\s+(.+?)\s*(?:검색해줘|검색해|검색|찾아줘|찾아|search)$", clean, re.I)
+    if m:
+        eng, q = m.group(1).lower(), m.group(2).strip()
+        if q:
+            enc = urllib.parse.quote_plus(q)
+            if eng in ("네이버", "naver"):
+                url = f"https://search.naver.com/search.naver?query={enc}"
+            elif eng in ("유튜브", "유투브", "youtube"):
+                url = f"https://www.youtube.com/results?search_query={enc}"
+            else:
+                url = f"https://www.google.com/search?q={enc}"
+            return {"kind": "open_url", "url": url, "use_mesh": (mode == "mesh"), "label": f"{m.group(1)} 검색 · {q}"}
+
+    # 6b. Instant Direct YouTube Play for specific song/video titles ("유튜브에서 아이유 밤편지 틀어줘")
+    # Semantic / curated requests ("최신/유명한/영어/추천") intentionally defer to Skydive Turbo (~1.5s)!
+    m_yt = re.match(
+        r"^(?:유튜브|유투브|youtube)(?:에서|에)?\s+(.+?)\s*(?:틀어줘|틀어|재생해줘|재생해|재생|켜줘)$",
+        clean,
+        re.I,
+    )
+    if m_yt:
+        q = m_yt.group(1).strip()
+        if q and not any(h in q.lower() for h in YT_CURATION_HINTS):
+            return {"kind": "youtube_play", "query": q, "label": f"YouTube 재생 · {q}"}
+
+    # 7. Instant Site or App Open ("크롬 열어줘", "메모장 켜줘", "유튜브 열어줘", "open notepad")
+    m = re.match(r"^(?:open|launch|start)\s+(.+)$", low)
+    if not m:
+        m = re.match(r"^(.+?)\s*(?:열어줘|열어|켜줘|켜|실행해줘|실행해|실행|띄워줘|띄워)$", low)
+    if m:
+        target = re.sub(r"(?:좀|을|를|앱|프로그램|창)$", "", m.group(1).strip()).strip()
+        if target in SITE_ALIASES:
+            name, url = SITE_ALIASES[target]
+            return {"kind": "open_url", "url": url, "use_mesh": (mode == "mesh"), "label": f"{name} 열기"}
+        if target in APP_ALIASES:
+            return {"kind": "launch_app", "app": APP_ALIASES[target], "display": target, "label": f"{target} 실행"}
+
+    return None
+
+
+def execute_fast_intent(intent: dict, on_screenshot: Optional[Callable[[str], None]] = None) -> tuple[bool, str, str]:
+    """Execute a parsed fast intent in ~20-120 ms. Returns (ok, summary_korean, log_kind)."""
+    kind = intent["kind"]
+
+    if kind == "stop_conversation":
+        return True, "연속 대화를 종료했습니다.", "info"
+
+    if kind == "volume":
+        d = intent["dir"]
+        if d == "up":
+            _tap_vk(VK_VOLUME_UP, intent.get("steps", 5))
+            return True, "볼륨을 올렸습니다.", "step"
+        if d == "down":
+            _tap_vk(VK_VOLUME_DOWN, intent.get("steps", 5))
+            return True, "볼륨을 줄였습니다.", "step"
+        _tap_vk(VK_VOLUME_MUTE, 1)
+        return True, "음소거를 전환했습니다.", "step"
+
+    if kind == "media":
+        vk = {"play_pause": VK_MEDIA_PLAY_PAUSE, "next": VK_MEDIA_NEXT_TRACK, "prev": VK_MEDIA_PREV_TRACK}[intent["action"]]
+        _tap_vk(vk, 1)
+        return True, f"{intent['label']} 완료.", "step"
+
+    if kind == "hotkey":
+        rc, out, err = _run_opensky_quick(["do", f"press {intent['key']}"])
+        return rc == 0, (f"{intent['label']} 완료." if rc == 0 else (err or out)), "step"
+
+    if kind == "window":
+        rc, out, err = _run_opensky_quick(["window", intent["op"]])
+        return rc == 0, (f"{intent['label']} 완료." if rc == 0 else (err or out)), "step"
+
+    if kind == "launch_app":
+        app = intent["app"]
+        if app.endswith(":"):
+            os.startfile(app)  # Windows URI like ms-settings:
+            return True, f"{intent['display']}을(를) 열었습니다.", "step"
+        rc, out, err = _run_opensky_quick(["launch", app], timeout=15)
+        if rc == 0:
+            return True, f"{intent['display']}을(를) 실행했습니다.", "step"
+        return False, err or out or f"{app} 실행 실패", "error"
+
+    if kind == "open_url":
+        url = intent["url"]
+        if intent.get("use_mesh"):
+            rc, out, err = _run_opensky_quick(["browser", "desk", "open", url], timeout=45)
+            return rc == 0, (f"Browser Mesh에서 열었습니다: {intent['label']}" if rc == 0 else (err or out)), "mesh"
+        webbrowser.open(url)
+        return True, f"{intent['label']} 페이지를 열었습니다.", "step"
+
+    if kind == "guide":
+        target = intent["target"]
+        marks = json.dumps([
+            {"kind": "circle", "target": target, "r": 36, "text": f"여기: {target}", "color": "violet"},
+            {"kind": "arrow", "to_target": target, "text": "위치", "color": "sky"},
+        ], ensure_ascii=False)
+        rc, out, err = _run_opensky_quick(["annotate", marks, "--ms", "4500"], timeout=15)
+        return rc == 0, (f"화면에 '{target}' 위치를 표시했습니다." if rc == 0 else f"화면에서 '{target}'을(를) 찾지 못했습니다."), "step"
+
+    if kind == "screenshot":
+        shot_file = win_native.data_dir() / "desk-preview.jpg"
+        rc, out, err = _run_opensky_quick(["screen", str(shot_file), "--marks", "--max", "1400"], timeout=15)
+        if rc == 0 and shot_file.exists():
+            if on_screenshot:
+                on_screenshot(str(shot_file))
+            return True, "현재 화면을 캡처했습니다.", "step"
+        return False, err or out, "error"
+
+    if kind == "ocr":
+        rc, out, err = _run_opensky_quick(["ocr"], timeout=15)
+        if rc == 0:
+            try:
+                txt = str(json.loads(out).get("text", "")).strip()
+            except Exception:
+                txt = out
+            return True, (txt[:700] if txt else "화면에서 인식된 글자가 없습니다."), "ai"
+        return False, err or out, "error"
+
+    if kind == "clipboard_get":
+        rc, out, err = _run_opensky_quick(["clip", "get"], timeout=10)
+        return rc == 0, (out[:600] if out else "클립보드가 비어 있습니다."), "ai"
+
+    if kind == "lock_pc":
+        ctypes.windll.user32.LockWorkStation()
+        return True, "화면을 잠갔습니다.", "step"
+
+    if kind == "clock":
+        now = datetime.now()
+        return True, f"현재 시각은 **{now.strftime('%H시 %M분 %S초')}**입니다.", "ai"
+
+    if kind == "date":
+        now = datetime.now()
+        days = ["월", "화", "수", "목", "금", "토", "일"]
+        return True, f"오늘은 **{now.year}년 {now.month}월 {now.day}일 ({days[now.weekday()]}요일)**입니다.", "ai"
+
+    if kind == "calc":
+        ans = _safe_calc(intent["expr"])
+        if ans is not None:
+            return True, f"`{intent['expr']}` = **{ans}**", "ai"
+        return False, "수식을 계산할 수 없습니다.", "error"
+
+    if kind == "youtube_play":
+        import velodesk_engine
+        q = intent["query"]
+        lang = "ko" if re.search(r"[가-힣]", q) else "en"
+        vids = velodesk_engine.search_youtube(q, recent="any", lang=lang, limit=5)
+        if vids:
+            top = vids[0]
+            webbrowser.open_new_tab(top["url"])
+            meta = " · ".join(x for x in (top.get("channel"), top.get("views"), top.get("duration")) if x)
+            return True, f"**{top['title']}** ({meta}) 영상을 Chrome 새 탭에서 바로 재생했습니다.", "ai"
+        enc = urllib.parse.quote_plus(q)
+        webbrowser.open_new_tab(f"https://www.youtube.com/results?search_query={enc}")
+        return True, f"YouTube에서 '{q}' 검색 결과를 열었습니다.", "step"
+
+    return False, "지원하지 않는 즉시 동작", "error"
+
+
+class VoiceSpeaker:
+    """Fast, non-blocking Korean/English spoken voice reply using Windows SAPI with instant barge-in cancel."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._proc: Optional[subprocess.Popen] = None
+
+    def stop(self) -> None:
+        with self._lock:
+            p = self._proc
+            self._proc = None
+        if p and p.poll() is None:
+            try:
+                p.kill()
+            except Exception:
+                pass
+
+    def speak(self, text: str, on_done: Optional[Callable[[], None]] = None) -> None:
+        self.stop()
+        clean = self._clean_for_speech(text)
+        if not clean:
+            if on_done:
+                on_done()
+            return
+
+        def _worker() -> None:
+            ps = (
+                "Add-Type -AssemblyName System.Speech; "
+                "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+                "$ko = $s.GetInstalledVoices() | Where-Object { $_.VoiceInfo.Culture.Name -like 'ko*' } | Select-Object -First 1; "
+                "if ($ko) { $s.SelectVoice($ko.VoiceInfo.Name) }; "
+                "$s.Rate = 2; "
+                "$txt = [Console]::In.ReadToEnd(); "
+                "if ($txt) { $s.Speak($txt) }; "
+                "$s.Dispose();"
+            )
+            try:
+                proc = subprocess.Popen(
+                    ["powershell", "-NoProfile", "-Command", ps],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    encoding="utf-8",
+                    creationflags=CREATE_NO_WINDOW,
+                )
+                with self._lock:
+                    self._proc = proc
+                proc.communicate(input=clean, timeout=25)
+            except Exception:
+                pass
+            finally:
+                with self._lock:
+                    self._proc = None
+                if on_done:
+                    try:
+                        on_done()
+                    except Exception:
+                        pass
+
+        threading.Thread(target=_worker, name="velodesk-tts", daemon=True).start()
+
+    @staticmethod
+    def _clean_for_speech(text: str) -> str:
+        t = re.sub(r"https?://\S+", "", text or "")
+        t = re.sub(r"[`*_#>\[\]()]", " ", t)
+        t = re.sub(r"\s+", " ", t).strip()
+        # Keep spoken answers crisp like Skydive (first 2 sentences, max 180 chars)
+        if len(t) > 180:
+            parts = re.split(r"(?<=[.!?다요])\s+", t)
+            acc = ""
+            for p in parts:
+                if len(acc) + len(p) <= 180:
+                    acc = (acc + " " + p).strip()
+                else:
+                    break
+            t = acc or t[:180]
+        return t
