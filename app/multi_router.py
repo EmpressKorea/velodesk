@@ -355,6 +355,8 @@ def call_provider_chat(
         payload["max_completion_tokens"] = max_tokens
     else:
         payload["max_tokens"] = max_tokens
+        if provider.get("id") == "ollama" and "qwen3" in model.lower():
+            payload["think"] = False
 
     buf = ""
     try:
@@ -392,7 +394,7 @@ def test_provider(provider: dict[str, Any]) -> dict[str, Any]:
     ok, txt, ms = call_provider_chat(
         provider,
         [{"role": "user", "content": "Reply OK only."}],
-        max_tokens=12,
+        max_tokens=32,
     )
     return {"ok": ok, "latency_ms": ms, "reply": txt[:120], "model": provider.get("model", "")}
 
