@@ -36,6 +36,7 @@ WAKE_WORD_RE = re.compile(
 WAKE_TRIGGER_RE = re.compile(
     r"(?:"
     r"(?:헤이|해이|에이|hey|hi|ok|okay)\s*(?:벨로\s*데스크|밸로\s*데스크|벨로우|밸로우|벨로야|밸로야|벨로|밸로|벨라|밸라|별로|블루|멜로|펠로|펠로우|베로|발로|델로|옐로|젤로|velodesk|vello|velo|bello|bella|below|bellow|fellow|mellow|yellow|vero)|"
+    r"(?:vello|velo|벨로|밸로)\s*[,!]?\s*(?:vello|velo|벨로|밸로)|"
     r"벨로\s*데스크|밸로\s*데스크|벨로야|밸로야|벨로우|밸로우|비서야|velodesk"
     r")",
     re.I,

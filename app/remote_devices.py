@@ -535,6 +535,12 @@ class _RemoteAgentManager:
                     if bh.lower().startswith("bearer "):
                         auth = bh[7:].strip()
                 if not hmac.compare_digest(auth, expected_tok):
+                    try:
+                        n = int(self.headers.get("Content-Length") or "0")
+                        if n > 0:
+                            self.rfile.read(min(n, 4096))
+                    except Exception:
+                        pass
                     self._send_json(401, {"ok": False, "error": "unauthorized"})
                     return
                 try:

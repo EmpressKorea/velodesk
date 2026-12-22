@@ -1063,6 +1063,31 @@ def _system_prompt(mode: str, desktop_ctx: str, steer_from: str = "") -> str:
     return "\n\n".join(parts)
 
 
+_TV_STT_TYPO_RE = re.compile(
+    r"(?:^|\s)(?:다비|디비|팁이|티뷔|티브이)(?=\s*(?:에서|에|로)?\s*(?:유튜브|유투브|넷플릭스|넷플|디즈니|티빙|쿠팡|웨이브|소리|볼륨|꺼|켜|틀어|바꿔|검색))",
+    re.I,
+)
+_HARD_TV_RE = re.compile(
+    r"(?:티비|티브이|티뷔|텔레비전|거실|안방|구글\s*티비|애플\s*티비|스마트\s*티비|리모컨|\btv\b|google\s*tv|apple\s*tv)",
+    re.I,
+)
+_HARD_PC_RE = re.compile(
+    r"(?:컴퓨터|컴에서|컴으로|피씨|\bpc\b|크롬|브라우저|노트북|데스크탑|데스크톱)",
+    re.I,
+)
+
+
+def _filter_tools_for_request(tools: list[dict], user_text: str) -> tuple[list[dict], str]:
+    norm_text = _TV_STT_TYPO_RE.sub(lambda m: (" " if m.group(0).startswith(" ") else "") + "TV", user_text)
+    is_tv = bool(_HARD_TV_RE.search(norm_text))
+    is_pc = bool(_HARD_PC_RE.search(norm_text))
+    if is_tv and not is_pc:
+        return [t for t in tools if (t.get("function") or {}).get("name") not in ("youtube_search", "open_url")], norm_text
+    if is_pc and not is_tv:
+        return [t for t in tools if (t.get("function") or {}).get("name") != "smart_tv_control"], norm_text
+    return tools, norm_text
+
+
 def _is_playback_tool_success(fn_name: str, fn_args: dict, res_text: str) -> bool:
     try:
         data = json.loads(res_text)
@@ -1149,6 +1174,8 @@ def run_turbo_turn(
                 messages.append({"role": "assistant", "content": h["assistant"]})
 
     effective_user = prompt_override or user_text
+    tools_raw = [] if prompt_override else _build_tools(mode)
+    tools, effective_user = _filter_tools_for_request(tools_raw, effective_user) if tools_raw else ([], effective_user)
     if pre_b64:
         user_txt = effective_user
         if pre_tree:
@@ -1163,7 +1190,6 @@ def run_turbo_turn(
     else:
         messages.append({"role": "user", "content": effective_user})
 
-    tools = [] if prompt_override else _build_tools(mode)
     client = _get_client()
     model_used = DEFAULT_TURBO_MODELS[0]
     step_num = 0
