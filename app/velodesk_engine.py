@@ -1052,7 +1052,13 @@ def _system_prompt(mode: str, desktop_ctx: str, steer_from: str = "") -> str:
             "- If the user says `컴퓨터`, `컴`, `PC`, `크롬`, `브라우저` OR asks for YouTube WITHOUT mentioning TV, ALWAYS use `youtube_search(auto_play=true)` on PC Chrome ONLY — NEVER send it to the TV! "
             "Use a natural Korean query + lang='ko' unless English is explicitly requested.\n"
             "4) DESKTOP SPEED: Batch steps in desktop_act or desktop_script; prefer element/name/text over pixel guessing. Never enter passwords or make payments.\n"
-            "5) SMART TV & MULTI-IP REMOTE DEVICES: Use `smart_tv_control` for TVs (`티비/TV/거실/구글티비/애플티비`). TV rows are HORIZONTAL (left->right): 2nd item = `['right','ok']`, 3rd item = `['right','right','ok']` (NEVER use `down` unless user says 아래/밑/다음 줄!). NEVER say '잠시만요/해드릴게요' without calling the tool first! Use `remote_device_control` for other IPs, remote VeloDesk PCs, Samsung/Roku TV, Android ADB, Home Assistant, or Wake-on-LAN.\n"
+            "5) SMART TV & MULTI-IP REMOTE DEVICES: Use `smart_tv_control` for TVs (`티비/TV/거실/구글티비/애플티비`). "
+            "TV UI RULE: TV rows are HORIZONTAL (left->right): '바로 오른쪽 거 / 오른쪽 거 틀어봐' = `['right','ok']`, 2nd item = `['right','ok']`, 3rd item = `['right','right','ok']`, Nth item = `['right']*(N-1)+['ok']` (NEVER use `down` unless user says 아래/밑/내려/다음 줄!). "
+            "TV SELECTION/BACK/HOME RULE: '지금 선택돼 있는 거 틀어줘/풀어줘' = `smart_tv_control(action='navigate', keys=['ok'])`! "
+            "'이전으로 / 이전 화면으로 / 그거 말고 이전으로 / 뒤로 돌아가 / 작동 안 해 앞으로 돌려줘' = `smart_tv_control(action='back')`! "
+            "'유튜브 들어가야지 / 유튜브 홈으로' = `smart_tv_control(action='open_app', app='youtube')`! "
+            "CONTINUOUS TV CONTEXT: If Active Target is Smart TV or the preceding turn controlled the TV, follow-up commands MUST continue controlling the TV (`smart_tv_control`) — NEVER click or open PC Chrome! "
+            "NEVER say '잠시만요/해드릴게요' without calling the tool first! Use `remote_device_control` for other IPs, remote VeloDesk PCs, Samsung/Roku TV, Android ADB, Home Assistant, or Wake-on-LAN.\n"
             "6) Reply naturally and concisely in Korean (1-3 sentences, clean Markdown)."
         )
     parts = [base, f"Current local time: {now_str}"]
@@ -1063,29 +1069,85 @@ def _system_prompt(mode: str, desktop_ctx: str, steer_from: str = "") -> str:
     return "\n\n".join(parts)
 
 
+_ACTIVE_TARGET: str = ""
+_ACTIVE_TARGET_TS: float = 0.0
+_ACTIVE_TARGET_TTL_S: float = 300.0
+
+
+def set_active_target(target: str) -> None:
+    global _ACTIVE_TARGET, _ACTIVE_TARGET_TS
+    _ACTIVE_TARGET = target
+    _ACTIVE_TARGET_TS = time.monotonic()
+
+
+def is_tv_context_active() -> bool:
+    return _ACTIVE_TARGET == "tv" and (time.monotonic() - _ACTIVE_TARGET_TS) <= _ACTIVE_TARGET_TTL_S
+
+
 _TV_STT_TYPO_RE = re.compile(
-    r"(?:^|\s)(?:다비|디비|팁이|티뷔|티브이)(?=\s*(?:에서|에|로)?\s*(?:유튜브|유투브|넷플릭스|넷플|디즈니|티빙|쿠팡|웨이브|소리|볼륨|꺼|켜|틀어|바꿔|검색))",
+    r"(?:^|\s)(?:키비|삐삐|기비|티피|띠비|다비|디비|팁이|티뷔|티브이)(?=\s*(?:에서|에|로|가|는)?\s*(?:유튜브|유투브|넷플릭스|넷플|디즈니|티빙|쿠팡|웨이브|소리|볼륨|꺼|켜|틀어|바꿔|검색|앞으로|뒤로|이전|홈))",
     re.I,
 )
+_STT_PLAY_TYPO_RE = re.compile(r"(선택(?:돼|되어|된)\s*있는\s*거\s*)풀어\s*줘", re.I)
+_STT_PLAY_TYPO2_RE = re.compile(r"틀어\s*져(?=\s*[.!?]*$)", re.I)
 _HARD_TV_RE = re.compile(
     r"(?:티비|티브이|티뷔|텔레비전|거실|안방|구글\s*티비|애플\s*티비|스마트\s*티비|리모컨|\btv\b|google\s*tv|apple\s*tv)",
     re.I,
 )
 _HARD_PC_RE = re.compile(
-    r"(?:컴퓨터|컴에서|컴으로|피씨|\bpc\b|크롬|브라우저|노트북|데스크탑|데스크톱)",
+    r"(?:컴퓨터|컴에서|컴으로|피씨|\bpc\b|크롬|브라우저|노트북|데스크탑|데스크톱|메모장|엑셀|탐색기|깃허브)",
+    re.I,
+)
+_TV_FOLLOWUP_RE = re.compile(
+    r"(?:오른쪽|왼쪽|위로|아래로|밑으로|내려|올려|이전\s*화면|이전으로|이전\s*거|뒤로|앞으로\s*돌려|홈으로|"
+    r"선택(?:돼|되어|된)|지금\s*선택|바로\s*(?:오른쪽|왼쪽|위|아래)|첫\s*번째|두\s*번째|세\s*번째|네\s*번째|"
+    r"그거\s*말고|다른\s*거|유튜브\s*들어가|유튜브.*홈|틀어\s*봐|틀어\s*줘|볼륨|소리|크게|작게|음소거|일시정지|재생)",
     re.I,
 )
 
 
-def _filter_tools_for_request(tools: list[dict], user_text: str) -> tuple[list[dict], str]:
-    norm_text = _TV_STT_TYPO_RE.sub(lambda m: (" " if m.group(0).startswith(" ") else "") + "TV", user_text)
+def _normalize_voice_stt(text: str) -> str:
+    s = _TV_STT_TYPO_RE.sub(lambda m: (" " if m.group(0).startswith(" ") else "") + "TV", text)
+    s = _STT_PLAY_TYPO_RE.sub(r"\1틀어줘", s)
+    s = _STT_PLAY_TYPO2_RE.sub("틀어줘", s)
+    return s
+
+
+def _is_tv_route(user_text: str, history: Optional[list[dict[str, str]]] = None) -> tuple[bool, str]:
+    norm_text = _normalize_voice_stt(user_text)
     is_tv = bool(_HARD_TV_RE.search(norm_text))
     is_pc = bool(_HARD_PC_RE.search(norm_text))
     if is_tv and not is_pc:
-        return [t for t in tools if (t.get("function") or {}).get("name") not in ("youtube_search", "open_url")], norm_text
+        return True, norm_text
     if is_pc and not is_tv:
-        return [t for t in tools if (t.get("function") or {}).get("name") != "smart_tv_control"], norm_text
-    return tools, norm_text
+        return False, norm_text
+    tv_recent = is_tv_context_active()
+    if not tv_recent and history:
+        recent_joined = " ".join(
+            f"{h.get('user', '')} {h.get('assistant', '')}" for h in history[-2:]
+        )
+        tv_recent = bool(_HARD_TV_RE.search(recent_joined))
+    if tv_recent and _TV_FOLLOWUP_RE.search(norm_text):
+        return True, norm_text
+    return False, norm_text
+
+
+def _filter_tools_for_request(
+    tools: list[dict],
+    user_text: str,
+    history: Optional[list[dict[str, str]]] = None,
+) -> tuple[list[dict], str, bool]:
+    tv_route, norm_text = _is_tv_route(user_text, history=history)
+    is_tv = bool(_HARD_TV_RE.search(norm_text))
+    is_pc = bool(_HARD_PC_RE.search(norm_text))
+    if tv_route:
+        blocked = {"youtube_search", "open_url", "desktop_act", "desktop_script", "desktop_screenshot", "desktop_elements"}
+        filtered = [t for t in tools if (t.get("function") or {}).get("name") not in blocked]
+        tagged = f"[Active Target: Smart TV] {norm_text}" if not is_tv else norm_text
+        return filtered, tagged, True
+    if is_pc and not is_tv:
+        return [t for t in tools if (t.get("function") or {}).get("name") != "smart_tv_control"], norm_text, False
+    return tools, norm_text, False
 
 
 def _is_playback_tool_success(fn_name: str, fn_args: dict, res_text: str) -> bool:
@@ -1135,7 +1197,14 @@ def run_turbo_turn(
     state_name = "guiding" if mode == "guide" else "running"
     desktop_ctx = fast_actions.capture_desktop_context()
 
-    need_screen = (not prompt_override) and (mode == "guide" or bool(SCREEN_HINT_RE.search(user_text)))
+    effective_user = prompt_override or user_text
+    tools_raw = [] if prompt_override else _build_tools(mode)
+    if tools_raw:
+        tools, effective_user, is_tv_turn = _filter_tools_for_request(tools_raw, effective_user, history=history)
+    else:
+        tools, is_tv_turn = [], False
+
+    need_screen = (not prompt_override) and (not is_tv_turn) and (mode == "guide" or bool(SCREEN_HINT_RE.search(user_text)))
     pre_b64: Optional[str] = None
     pre_tree: str = ""
     if need_screen:
@@ -1164,7 +1233,7 @@ def run_turbo_turn(
             on_screenshot(shot_path)
 
     messages: list[dict[str, Any]] = [
-        {"role": "system", "content": _system_prompt(mode, desktop_ctx, steer_from=steer_from)}
+        {"role": "system", "content": _system_prompt(mode, "" if is_tv_turn else desktop_ctx, steer_from=steer_from)}
     ]
     if not prompt_override:
         for h in history[-6:]:
@@ -1172,10 +1241,6 @@ def run_turbo_turn(
                 messages.append({"role": "user", "content": h["user"]})
             if h.get("assistant"):
                 messages.append({"role": "assistant", "content": h["assistant"]})
-
-    effective_user = prompt_override or user_text
-    tools_raw = [] if prompt_override else _build_tools(mode)
-    tools, effective_user = _filter_tools_for_request(tools_raw, effective_user) if tools_raw else ([], effective_user)
     if pre_b64:
         user_txt = effective_user
         if pre_tree:
@@ -1343,6 +1408,10 @@ def run_turbo_turn(
             res_text, img_b64 = _execute_tool(fn_name, fn_args, on_screenshot=on_screenshot)
             tool_ms = int((time.perf_counter() - t_tool) * 1000)
             on_log("step", f"{friendly} ({tool_ms}ms)")
+            if fn_name == "smart_tv_control":
+                set_active_target("tv")
+            elif fn_name in ("youtube_search", "open_url", "launch_app"):
+                set_active_target("pc")
             if _is_playback_tool_success(fn_name, fn_args, res_text):
                 silent_playback = True
                 on_status("silent_play", f"{friendly} · 재생 시작")

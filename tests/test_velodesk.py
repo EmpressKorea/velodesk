@@ -138,6 +138,59 @@ def test_always_on_voice_watchdog_and_ring_buffer() -> None:
     print("PASS test_always_on_voice_watchdog_and_ring_buffer")
 
 
+def test_korean_stt_homophones_and_sticky_tv_context() -> None:
+    import speech_filter as sf
+    import tv_control
+    import velodesk_engine as ve
+
+    # 1. '이전으로' must map to 'back', NOT 'rewind'
+    assert tv_control.KEY_ALIASES["이전으로"] == "back", tv_control.KEY_ALIASES["이전으로"]
+
+    # 2. Loud/direct AI corrections and Korean STT homophones must pass Layer 2 immediately
+    for phrase in (
+        "키비 유튜브 앞으로 돌려줘.",
+        "삐삐 유튜브가 지금 작동을 안 하네. 앞으로 돌려줘.",
+        "컴퓨터에서 들으면 안 돼.",
+        "컴퓨터 꺼놓고",
+        "지금 선택돼 있는 거 풀어줘.",
+        "바로 오른쪽 거 틀어봐.",
+    ):
+        d = sf.evaluate_addressed_speech(phrase, peak_level=0.05, is_continuous=True, allow_local_llm=False)
+        assert d.allow, f"Falsely blocked: {phrase!r} -> {d}"
+
+    # 3. Korean STT typos normalize to TV & playback verbs
+    assert ve._normalize_voice_stt("키비 유튜브 앞으로 돌려줘") == "TV 유튜브 앞으로 돌려줘"
+    assert ve._normalize_voice_stt("삐삐 유튜브가 지금 작동을 안 하네") == "TV 유튜브가 지금 작동을 안 하네"
+    assert ve._normalize_voice_stt("지금 선택돼 있는 거 풀어줘") == "지금 선택돼 있는 거 틀어줘"
+
+    # 4. Sticky TV context hides PC Chrome / desktop_act tools so follow-ups NEVER touch PC Chrome
+    fake_tools = [
+        {"function": {"name": "smart_tv_control"}},
+        {"function": {"name": "youtube_search"}},
+        {"function": {"name": "open_url"}},
+        {"function": {"name": "desktop_act"}},
+        {"function": {"name": "browser_tab_control"}},
+    ]
+    ve.set_active_target("tv")
+    try:
+        for followup in (
+            "바로 오른쪽 거 GPT 라이브 1.2 출시라는 것 좀 틀어봐",
+            "이전 화면으로 바꿔 줘",
+            "아래로 이동해봐",
+            "지금 선택돼 있는 거 풀어줘",
+            "유튜브 들어가야지",
+        ):
+            ft, tagged, is_tv = ve._filter_tools_for_request(fake_tools, followup)
+            names = {t["function"]["name"] for t in ft}
+            assert is_tv and "smart_tv_control" in names and "youtube_search" not in names and "desktop_act" not in names, (followup, names)
+        # Explicit PC correction must still allow closing PC YouTube tab!
+        assert fast_actions.parse_fast_intent("컴퓨터에서 들으면 안 돼.")["kind"] == "youtube_close_all"
+        assert fast_actions.parse_fast_intent("컴퓨터 유튜브는 끄라고.")["kind"] == "youtube_close_all"
+    finally:
+        ve.set_active_target("")
+    print("PASS test_korean_stt_homophones_and_sticky_tv_context")
+
+
 if __name__ == "__main__":
     test_fast_actions_parser()
     test_multi_router_catalog_and_config()
@@ -146,4 +199,5 @@ if __name__ == "__main__":
     test_speech_filter_and_wake_word()
     test_remote_devices_and_auth()
     test_always_on_voice_watchdog_and_ring_buffer()
+    test_korean_stt_homophones_and_sticky_tv_context()
     print("ALL VELODESK TESTS PASSED")

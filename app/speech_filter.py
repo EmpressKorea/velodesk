@@ -85,14 +85,15 @@ STOP_CMD_RE = re.compile(
 # Clear direct commands / requests aimed at a desktop & TV assistant (0ms instant pass)
 DIRECT_COMMAND_RE = re.compile(
     r"(?:"
-    r"틀어\s*줘|틀어|열어\s*줘|열어|켜\s*줘|꺼\s*줘|닫아\s*줘|찾아\s*줘|검색해\s*줘|검색해|"
-    r"알려\s*줘|보여\s*줘|해\s*줘|바꿔\s*줘|옮겨\s*줘|올려\s*줘|내려\s*줘|줄여\s*줘|키워\s*줘|"
+    r"틀어\s*줘|틀어\s*져|틀어\s*봐|틀어|풀어\s*줘|열어\s*줘|열어|켜\s*줘|꺼\s*줘|꺼\s*놔|꺼\s*놓고|끄라고|끄고|닫아\s*줘|찾아\s*줘|검색해\s*줘|검색해|"
+    r"알려\s*줘|보여\s*줘|해\s*줘|바꿔\s*줘|바꿔|옮겨\s*줘|올려\s*줘|내려\s*줘|줄여\s*줘|키워\s*줘|돌려\s*줘|이동해|이동|"
     r"읽어\s*줘|요약해\s*줘|번역해\s*줘|설명해\s*줘|정리해\s*줘|저장해\s*줘|복사해\s*줘|적어\s*줘|"
-    r"재생해\s*줘|멈춰\s*줘|지워\s*줘|만들어\s*줘|고쳐\s*줘|확인해\s*줘|분석해\s*줘|비교해\s*줘|"
-    r"유튜브|유투브|넷플릭스|넷플|디즈니|티빙|쿠팡플레이|웨이브|크롬|메모장|계산기|깃허브|"
-    r"구글\s*티비|애플\s*티비|거실\s*티비|티비|텔레비전|페어링|핀\s*코드|리모컨|"
-    r"오른쪽|왼쪽|위로|아래로|뒤로|돌아가|이전으로|기존으로|기전으로|홈으로|일시정지|음소거|볼륨|다음\s*곡|이전\s*곡|스크린샷|캡처|화면|"
-    r"첫\s*번째|두\s*번째|세\s*번째|네\s*번째|다섯\s*번째|처음\s*거|말고|바꿔|들어\s*줘|다른\s*거|다른\s*걸로|자막|현악기|클래식|노래|음악|영상|크게|작게|"
+    r"재생해\s*줘|멈춰\s*줘|지워\s*줘|만들어\s*줘|고쳐\s*줘|확인해\s*줘|분석해\s*줘|비교해\s*줘|들어가|"
+    r"유튜브|유투브|넷플릭스|넷플|디즈니|티빙|쿠팡플레이|웨이브|크롬|메모장|계산기|깃허브|컴퓨터|피씨|노트북|"
+    r"구글\s*티비|애플\s*티비|거실\s*티비|티비|키비|삐삐|기비|다비|디비|텔레비전|페어링|핀\s*코드|리모컨|"
+    r"오른쪽|왼쪽|위로|아래로|밑으로|뒤로|앞으로|돌아가|이전으로|기존으로|기전으로|이전\s*화면|홈으로|일시정지|음소거|볼륨|다음\s*곡|이전\s*곡|스크린샷|캡처|화면|선택|"
+    r"첫\s*번째|두\s*번째|세\s*번째|네\s*번째|다섯\s*번째|처음\s*거|말고|들어\s*줘|다른\s*거|다른\s*걸로|자막|현악기|클래식|노래|음악|영상|크게|작게|"
+    r"안\s*돼|작동.*안|못\s*알아|"
     r"\b(?:open|play|search|close|pause|mute|volume|click|scroll|translate|summarize|youtube|netflix|tv)\b"
     r")",
     re.I,
@@ -186,13 +187,14 @@ def _ask_local_ai_addressed(text: str, last_ai_text: str = "") -> Optional[bool]
         return None
     ctx = (last_ai_text or "").strip()[-200:]
     sys_prompt = (
-        "You are a strict speech-addressing classifier for a desktop & smart-TV voice AI assistant named VeloDesk.\n"
+        "You are a speech-addressing classifier for a desktop & smart-TV voice AI assistant named VeloDesk.\n"
         "Decide if the transcribed microphone utterance is DIRECTED AT THE AI ASSISTANT (YES), "
         "or is EXTERNAL/BACKGROUND SPEECH such as talking to another person in the room, family/colleagues, "
-        "delivery person, a phone call, TV/YouTube dialogue, or muttering to oneself (NO).\n"
-        "IMPORTANT: When the user is speaking to another human (social chat, personal requests, physical chores, "
-        "asking someone about dinner/plans/errands) rather than asking a computer/TV AI to perform a task or answer a question, "
-        "ALWAYS output NO.\n"
+        "a phone call, or TV/YouTube dialogue (NO).\n"
+        "IMPORTANT:\n"
+        "- Corrections, cancellations, complaints, or follow-ups about the computer, TV, YouTube, browser, or what the AI just did "
+        "(e.g., '컴퓨터에서 들으면 안 돼', '컴퓨터 꺼놓고', '그거 말고', '지금 선택돼 있는 거 풀어줘', '작동을 안 하네', '아니 그거 말고') are ALWAYS YES!\n"
+        "- Only output NO when the speaker is clearly talking to another human (personal chat, dinner/errands, phone call) or TV/video dialogue.\n"
         "Output ONLY a single word: YES or NO."
     )
     user_msg = (
@@ -301,8 +303,8 @@ def evaluate_addressed_speech(
         return FilterDecision(False, "", "짧은 추임새/잡음 무시", "layer1_noise", 0)
 
     # Very quiet ambient / silence hallucination during continuous background listening
-    # (Measured on real desk mic: actual user speech is lv=0.14..0.55; silent hallucinations are lv<=0.06)
-    if is_continuous and not has_wake and 0.0 < peak_level < 0.075:
+    # (Allow natural quiet speech >=0.042 while blocking room-noise hallucinations <=0.03)
+    if is_continuous and not has_wake and 0.0 < peak_level < 0.042:
         return FilterDecision(False, "", f"무음/배경 잡음 무시 (level={peak_level:.2f})", "layer1_distance", 0)
 
     # Explicit phone call / human-to-human greeting

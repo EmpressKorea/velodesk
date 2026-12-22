@@ -257,15 +257,17 @@ def parse_fast_intent(text: str, mode: str = "act") -> Optional[dict]:
         return {"kind": "stop_conversation", "label": "대화 종료"}
 
     # Never hijack Smart TV / Remote PC / explicit IPv4 requests into local PC fast_actions!
-    if re.search(r"(?:티비|텔레비전|거실|안방|구글\s*티비|애플\s*티비|스마트\s*티비|리모컨|\btv\b|google\s*tv|apple\s*tv|원격|서브\s*컴|다른\s*(?:컴|피씨|기기|ip)|홈\s*어시스턴트|\b\d{1,3}(?:\.\d{1,3}){3}\b)", clean, re.I):
+    if re.search(r"(?:티비|티브이|티뷔|텔레비전|거실|안방|구글\s*티비|애플\s*티비|스마트\s*티비|리모컨|\btv\b|google\s*tv|apple\s*tv|(?:키비|삐삐|기비|티피|띠비|다비|디비|팁이)\s*(?:에서|에|로|가|는)?\s*(?:유튜브|유투브|넷플릭스|넷플|디즈니|티빙|쿠팡|소리|볼륨|꺼|켜|틀어|바꿔|앞으로|뒤로|이전|홈)|원격|서브\s*컴|다른\s*(?:컴|피씨|기기|ip)|홈\s*어시스턴트|\b\d{1,3}(?:\.\d{1,3}){3}\b)", clean, re.I):
         return None
 
     if re.search(r"^(?:이전|앞|먼저|전에|중복|겹친|두\s*개).*(?:유튜브|유투브|곡|노래|음악|영상|거|탭).*(?:닫아|꺼|끄|종료|없애)", clean) or re.search(
         r"^(?:이전\s*거|이전거|이전\s*탭|앞에\s*거)\s*(?:닫아줘|닫아|꺼줘|꺼|종료해줘|끄기|끄자)[\s.!?]*$", clean
     ):
         return {"kind": "youtube_close_prev", "label": "이전 유튜브 탭 닫기"}
-    if re.search(r"^(?:유튜브|유투브|음악|노래|배경음악|bgm)\s*(?:다\s*|전부\s*)?(?:꺼줘|꺼|닫아줘|닫아|종료해줘|종료|멈춰줘)[\s.!?]*$", clean, re.I):
-        return {"kind": "youtube_close_all", "label": "유튜브 음악 닫기"}
+    if re.search(r"^(?:(?:컴퓨터|컴|피씨|pc|크롬)\s*(?:에서|에|의)?\s*)?(?:유튜브|유투브|음악|노래|배경음악|bgm)(?:는|은|를|도)?\s*(?:다\s*|전부\s*)?(?:꺼줘|꺼|꺼놔|꺼놓고|끄라고|닫아줘|닫아|종료해줘|종료|멈춰줘)[\s.!?]*$", clean, re.I) or re.search(
+        r"^(?:컴퓨터|컴|피씨|pc)(?:에서|에)\s*(?:들으면|틀면|재생하면)\s*안\s*돼[\s.!?]*$", clean, re.I
+    ):
+        return {"kind": "youtube_close_all", "label": "PC 유튜브 탭 닫기"}
 
     # Never hijack compound multi-step instructions
     if any(h in low for h in MULTI_STEP_HINTS):

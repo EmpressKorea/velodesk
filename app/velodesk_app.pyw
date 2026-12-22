@@ -2142,6 +2142,8 @@ class VeloDeskDesk(QtWidgets.QWidget):
                 QtCore.QTimer.singleShot(350, self._on_relisten_requested)
 
     def _on_relisten_requested(self) -> None:
+        if time.monotonic() < getattr(self, "_wake_pending_until", 0.0):
+            return
         if self._live_conv and self.isVisible() and not self._recording and not self.runner.is_running:
             self._last_voice_activity_at = time.monotonic()
             QtCore.QTimer.singleShot(220, self._start_voice)
@@ -2205,7 +2207,9 @@ class VeloDeskDesk(QtWidgets.QWidget):
         self._sync_mode_ui()
 
     def _on_wake_word_detected(self, trailing_cmd: str) -> None:
-        self._last_voice_activity_at = time.monotonic()
+        now_m = time.monotonic()
+        self._last_voice_activity_at = now_m
+        self._wake_pending_until = now_m + 1.2
         if hasattr(self, "wake_listener"):
             self.wake_listener.pause()
         self.summon(focus_input=False)
@@ -2534,6 +2538,7 @@ class VeloDeskDesk(QtWidgets.QWidget):
             and not self._recording
             and not self.runner.is_running
             and not self.speaker.is_speaking
+            and now_mono >= getattr(self, "_wake_pending_until", 0.0)
             and (now_ts - getattr(self, "_last_standby_kick", 0.0)) >= 3.0
         ):
             self._last_standby_kick = now_ts
