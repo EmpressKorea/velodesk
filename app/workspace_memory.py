@@ -61,7 +61,18 @@ def load_config() -> dict[str, Any]:
                 return data
         except Exception:
             pass
-    return {"roots": [], "user_brief": "", "sites": [], "aliases": {}, "rules_files": [], "docs_dirs": [], "key_workflows": []}
+    return {
+        "roots": [],
+        "user_brief": "",
+        "sites": [],
+        "aliases": {},
+        "rules_files": [],
+        "docs_dirs": [],
+        "key_workflows": [],
+        "ignore_patterns": [],
+        "servers": [],
+        "packages": {},
+    }
 
 
 def save_config(cfg: dict[str, Any]) -> None:
@@ -153,14 +164,21 @@ def _classify_dir(p: Path) -> Optional[dict[str, Any]]:
     }
 
 
-def _scan_roots(roots: list[str]) -> list[dict[str, Any]]:
+def _is_ignored(name: str, ignore_patterns: list[str]) -> bool:
+    if not ignore_patterns:
+        return False
+    low = (name or "").lower()
+    return any(pat.lower() in low for pat in ignore_patterns if pat)
+
+
+def _scan_roots(roots: list[str], ignore_patterns: Optional[list[str]] = None) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     seen_paths: set[str] = set()
+    ign = list(ignore_patterns or [])
     for root_str in roots:
         root = Path(root_str)
         if not root.exists() or not root.is_dir():
             continue
-        # Scan level-1 project directories + standard sub-collections (games/, tools/, apps/)
         candidates: list[tuple[Path, str]] = []
         try:
             for child in sorted(root.iterdir(), key=lambda x: x.name.lower()):
@@ -170,11 +188,11 @@ def _scan_roots(roots: list[str]) -> list[dict[str, Any]]:
                 if low in ("games", "apps", "tools") and not (child / "app" / "build.gradle.kts").exists():
                     try:
                         for sub in sorted(child.iterdir(), key=lambda x: x.name.lower()):
-                            if sub.is_dir():
+                            if sub.is_dir() and not _is_ignored(sub.name, ign):
                                 candidates.append((sub, low))
                     except Exception:
                         pass
-                else:
+                elif not _is_ignored(child.name, ign):
                     candidates.append((child, ""))
         except Exception:
             continue
@@ -209,6 +227,13 @@ def _build_profile_markdown(cfg: dict[str, Any], projects: list[dict[str, Any]])
     workflows = cfg.get("key_workflows") or []
     if workflows:
         lines.append("Core Workflows & Standards: " + " | ".join(str(w) for w in workflows[:10]))
+    servers = cfg.get("servers") or []
+    if servers:
+        lines.append("Servers & Infrastructure: " + " | ".join(str(s) for s in servers[:6]))
+    packages = cfg.get("packages") or {}
+    if packages:
+        pkg_bits = [f"{v} ({k})" for k, v in list(packages.items())[:26]]
+        lines.append(f"Published Packages ({len(packages)}): " + ", ".join(pkg_bits))
     apps = [p["name"] for p in projects if p["kind"] == "app"]
     games = [p["name"] for p in projects if p["kind"] == "game"]
     tools = [p["name"] for p in projects if p["kind"] in ("tool", "project") and p["name"] not in apps and p["name"] not in games]
@@ -250,16 +275,19 @@ def refresh_index(force: bool = False) -> dict[str, Any]:
 
     cfg = load_config()
     roots = [str(r) for r in (cfg.get("roots") or []) if str(r).strip()]
-    projects = _scan_roots(roots)
+    ignore_patterns = [str(x) for x in (cfg.get("ignore_patterns") or []) if str(x).strip()]
+    projects = _scan_roots(roots, ignore_patterns=ignore_patterns)
     profile_md = _build_profile_markdown(cfg, projects)
     idx = {
         "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "roots": roots,
+        "ignore_patterns": ignore_patterns,
         "rules_files": [str(x) for x in (cfg.get("rules_files") or [])],
         "docs_dirs": [str(x) for x in (cfg.get("docs_dirs") or [])],
         "user_brief": str(cfg.get("user_brief") or "").strip(),
         "sites": cfg.get("sites") or [],
         "aliases": cfg.get("aliases") or {},
+        "packages": cfg.get("packages") or {},
         "projects": projects,
         "profile_md": profile_md,
         "counts": {
@@ -490,12 +518,13 @@ def execute_workspace_action(
                 if dd.exists():
                     doc_dirs.append(dd)
         # Also include top-level non-secret .md files (like DESIGN.md) and tools/*/README.md
+        ign = list(idx.get("ignore_patterns") or [])
         candidate_files: list[Path] = []
         seen_f: set[str] = set()
         for dd in doc_dirs:
             if dd.exists():
                 for f in sorted(dd.glob("*.md")):
-                    if not _SKIP_FILE_RE.search(f.name) and str(f).lower() not in seen_f:
+                    if not _SKIP_FILE_RE.search(f.name) and not _is_ignored(f.name, ign) and str(f).lower() not in seen_f:
                         seen_f.add(str(f).lower())
                         candidate_files.append(f)
         for r in idx.get("roots") or []:
@@ -510,7 +539,7 @@ def execute_workspace_action(
             td = rp / "tools"
             if td.exists():
                 for sub in sorted(td.iterdir()):
-                    if sub.is_dir():
+                    if sub.is_dir() and not _is_ignored(sub.name, ign):
                         for fn in ("README.md", "POSTAL.md"):
                             f = sub / fn
                             if f.exists() and str(f).lower() not in seen_f:
