@@ -136,7 +136,8 @@ def load_settings() -> dict:
         "voice_wake_word_only": False,
         "voice_always_wake": True,
         "live_conversation": False,
-        "whisper_model": "tiny",
+        "live_idle_timeout_s": 180,
+        "whisper_model": "base",
         "show_aura": True,
     }
     if SETTINGS_FILE.exists():
@@ -711,9 +712,14 @@ class VeloDeskDesk(QtWidgets.QWidget):
         QtGui.QShortcut(QtGui.QKeySequence("Ctrl+L"), self, self._clear_chat)
         QtGui.QShortcut(QtGui.QKeySequence("Ctrl+Shift+C"), self, self._copy_last_reply)
 
-        # Pre-warm TLS/HTTP2 to OpenAI Skydive Fast + local Whisper in background
+        # Pre-warm TLS/HTTP2 to OpenAI Skydive Fast + local Whisper (base) in background
         velodesk_engine.warmup_connection_async()
-        realtime_voice.warmup_local_whisper_async(str(self.cfg.get("whisper_model", "tiny")))
+        w_model = str(self.cfg.get("whisper_model", "base") or "base")
+        if w_model == "tiny":
+            w_model = "base"
+            self.cfg["whisper_model"] = "base"
+            save_settings(self.cfg)
+        realtime_voice.warmup_local_whisper_async(w_model)
         try:
             import workspace_memory
             workspace_memory.warmup_async()
@@ -725,7 +731,7 @@ class VeloDeskDesk(QtWidgets.QWidget):
         self.wake_listener = wake_listener.WakeWordListener(
             on_wake=lambda cmd: self.signals.wakeWordDetected.emit(cmd),
             is_busy=lambda: bool(self._recording or self.speaker.is_speaking or self._live_conv),
-            model_size=str(self.cfg.get("whisper_model", "tiny")),
+            model_size=w_model,
         )
         if self.cfg.get("voice_always_wake", True):
             self._live_conv = False
@@ -1432,6 +1438,30 @@ class VeloDeskDesk(QtWidgets.QWidget):
         self.chk_always_wake.setChecked(bool(self.cfg.get("voice_always_wake", True)))
         self.chk_always_wake.toggled.connect(self._on_always_wake_toggled)
         lay.addWidget(self.chk_always_wake)
+
+        krow = QtWidgets.QHBoxLayout()
+        krow.setSpacing(8)
+        klbl = QtWidgets.QLabel("대화 유지 시간")
+        klbl.setObjectName("mutedLabel")
+        krow.addWidget(klbl)
+        self.live_idle_combo = QtWidgets.QComboBox()
+        keep_opts = [
+            (60, "1분 무응답 후 '헤이 벨로' 대기"),
+            (180, "3분 무응답 후 '헤이 벨로' 대기 (추천)"),
+            (300, "5분 무응답 후 '헤이 벨로' 대기"),
+            (600, "10분 무응답 후 '헤이 벨로' 대기"),
+            (0, "계속 유지 ('그만'/Esc×2로 직접 종료)"),
+        ]
+        cur_keep = int(self.cfg.get("live_idle_timeout_s", 180))
+        keep_idx = 1
+        for idx, (sec_val, sec_lbl) in enumerate(keep_opts):
+            self.live_idle_combo.addItem(sec_lbl, sec_val)
+            if sec_val == cur_keep:
+                keep_idx = idx
+        self.live_idle_combo.setCurrentIndex(keep_idx)
+        self.live_idle_combo.currentIndexChanged.connect(self._on_live_idle_changed)
+        krow.addWidget(self.live_idle_combo, 1)
+        lay.addLayout(krow)
 
         row = QtWidgets.QHBoxLayout()
         row.setSpacing(8)
@@ -2152,10 +2182,23 @@ class VeloDeskDesk(QtWidgets.QWidget):
                 QtCore.QTimer.singleShot(450, lambda: self._on_relisten_requested(reset_idle=True))
 
     def _live_idle_timeout_sec(self) -> float:
-        return max(8.0, float(self.cfg.get("live_idle_timeout_s", 18.0)))
+        raw = float(self.cfg.get("live_idle_timeout_s", 180.0))
+        if raw <= 0.0:
+            return 0.0
+        return max(30.0, raw)
+
+    def _is_live_idle_expired(self, now_mono: Optional[float] = None) -> bool:
+        budget = self._live_idle_timeout_sec()
+        if budget <= 0.0:
+            return False
+        now = time.monotonic() if now_mono is None else now_mono
+        return (now - self._last_voice_activity_at) >= budget
 
     def _on_relisten_requested(self, reset_idle: bool = True) -> None:
         if time.monotonic() < getattr(self, "_wake_pending_until", 0.0):
+            return
+        if self.speaker.is_speaking:
+            QtCore.QTimer.singleShot(250, lambda: self._on_relisten_requested(reset_idle=reset_idle))
             return
         if self._live_conv and self.isVisible() and not self._recording and not self.runner.is_running:
             if reset_idle:
@@ -2265,7 +2308,7 @@ class VeloDeskDesk(QtWidgets.QWidget):
         if self.cfg.get("voice_filter_external", True):
             speech_filter.warmup_async()
         use_rt = bool(self.cfg.get("voice_realtime", True)) and bool(realtime_voice.load_openai_api_key())
-        model_sz = str(self.cfg.get("whisper_model", "tiny"))
+        model_sz = str(self.cfg.get("whisper_model", "base") or "base")
         self._voice_heard_speech = False
         self._voice_silence_since = 0.0
         self._voice_peak_level = 0.0
@@ -2273,13 +2316,16 @@ class VeloDeskDesk(QtWidgets.QWidget):
 
         if use_rt:
             idle_budget = self._live_idle_timeout_sec()
-            rem = idle_budget - (time.monotonic() - self._last_voice_activity_at)
-            rt_idle = max(8.0, min(idle_budget, rem if rem > 0 else idle_budget))
+            if idle_budget <= 0.0:
+                rt_idle = 300.0
+            else:
+                rem = idle_budget - (time.monotonic() - self._last_voice_activity_at)
+                rt_idle = max(20.0, min(300.0, rem if rem > 0 else idle_budget))
             rt = realtime_voice.RealtimeVoiceSession(
                 on_partial=lambda txt: self.signals.voicePartial.emit(txt),
                 on_final=lambda txt, err: self.signals.voiceTranscribed.emit(txt, err),
                 on_status=lambda msg: self.signals.voiceStatus.emit(msg),
-                language="ko",
+                language="auto",
                 fallback_model=model_sz,
                 idle_timeout_s=rt_idle,
             )
@@ -2350,7 +2396,7 @@ class VeloDeskDesk(QtWidgets.QWidget):
             self._set_visual_state("idle", "")
             return
         self._set_visual_state("running", "로컬 초고속 음성 인식 중...")
-        model_sz = str(self.cfg.get("whisper_model", "tiny"))
+        model_sz = str(self.cfg.get("whisper_model", "base") or "base")
 
         def worker() -> None:
             try:
@@ -2382,11 +2428,14 @@ class VeloDeskDesk(QtWidgets.QWidget):
 
     def _on_voice_partial(self, text: str) -> None:
         if text and self._recording:
+            self._last_voice_activity_at = time.monotonic()
             self.input_box.setText(text)
             self._sync_primary_btn()
 
     def _on_voice_status(self, msg: str) -> None:
         if msg and self._recording:
+            if "실시간 인식 중" in msg or "문장 끝" in msg:
+                self._last_voice_activity_at = time.monotonic()
             self._set_visual_state("listening", msg)
 
     def _on_voice_transcribed(self, text: str, err: str) -> None:
@@ -2396,12 +2445,18 @@ class VeloDeskDesk(QtWidgets.QWidget):
         self._rt_voice = None
         if err:
             self.input_box.clear()
-            if err in ("idle_timeout", "idle_disconnect") and self.cfg.get("voice_always_wake", True):
-                self._sleep_live_conv_to_wake(err)
+            if err in ("idle_timeout", "idle_disconnect"):
+                if self.cfg.get("voice_always_wake", True) and self._is_live_idle_expired():
+                    self._sleep_live_conv_to_wake(err)
+                    return
+                if self._live_conv and self.isVisible():
+                    QtCore.QTimer.singleShot(350, lambda: self._on_relisten_requested(reset_idle=False))
+                    return
+                self._sync_wake_listener()
                 return
             if self._live_conv and self.isVisible():
                 self._set_visual_state("listening", "연속 대화 대기 재연결 중...")
-                QtCore.QTimer.singleShot(900, self._on_relisten_requested)
+                QtCore.QTimer.singleShot(900, lambda: self._on_relisten_requested(reset_idle=False))
                 return
             self._open_panel(tab=0)
             self._append_chat("error", f"음성 변환 실패: {err}")
@@ -2416,7 +2471,7 @@ class VeloDeskDesk(QtWidgets.QWidget):
         if not text:
             self._set_visual_state("idle", "")
             if self._live_conv and self.isVisible():
-                if self.cfg.get("voice_always_wake", True) and (time.monotonic() - self._last_voice_activity_at) >= self._live_idle_timeout_sec():
+                if self.cfg.get("voice_always_wake", True) and self._is_live_idle_expired():
                     self._sleep_live_conv_to_wake("empty_idle")
                 else:
                     QtCore.QTimer.singleShot(250, lambda: self._on_relisten_requested(reset_idle=False))
@@ -2456,13 +2511,13 @@ class VeloDeskDesk(QtWidgets.QWidget):
             if layer == "layer1_sleep" and self.cfg.get("voice_always_wake", True):
                 self._sleep_live_conv_to_wake("dismissed_by_user")
                 return
-            if layer not in ("layer1_echo", "layer1_distance", "layer1_noise"):
+            if layer in ("layer1_human", "layer3_local_ai"):
                 self._consecutive_ignored_speech += 1
-            idle_expired = (time.monotonic() - self._last_voice_activity_at) >= self._live_idle_timeout_sec()
+            idle_expired = self._is_live_idle_expired()
             if self._live_conv and self.cfg.get("voice_always_wake", True) and (
-                self._consecutive_ignored_speech >= 2 or idle_expired
+                self._consecutive_ignored_speech >= 4 or idle_expired
             ):
-                why = "external_chatter_2x" if self._consecutive_ignored_speech >= 2 else "idle_after_ignore"
+                why = "external_chatter_4x" if self._consecutive_ignored_speech >= 4 else "idle_after_ignore"
                 self._sleep_live_conv_to_wake(why)
                 return
             self.sub_label.setText(f"외부 대화 무시됨 · {detail}")
@@ -2546,20 +2601,22 @@ class VeloDeskDesk(QtWidgets.QWidget):
                 if hasattr(self, "wake_listener"):
                     self.wake_listener._log(f"RECORDING_WATCHDOG_HEAL (mic_bad={mic_bad}, rt_bad={rt_bad})")
                 self._stop_voice(run_transcribe=False)
-                if self._live_conv and self.cfg.get("voice_always_wake", True) and (now_mono - self._last_voice_activity_at) >= self._live_idle_timeout_sec():
+                if self._live_conv and self.cfg.get("voice_always_wake", True) and self._is_live_idle_expired(now_mono):
                     self._sleep_live_conv_to_wake("stalled_idle")
                 elif self._live_conv and self.isVisible():
                     QtCore.QTimer.singleShot(500, lambda: self._on_relisten_requested(reset_idle=False))
                 else:
                     self._sync_wake_listener()
 
+        rt_speaking = bool(self._rt_voice is not None and self._rt_voice.speech_started)
         if (
             self._live_conv
             and self.cfg.get("voice_always_wake", True)
             and not self.runner.is_running
             and not self.speaker.is_speaking
             and not self._voice_heard_speech
-            and (now_mono - self._last_voice_activity_at) >= self._live_idle_timeout_sec()
+            and not rt_speaking
+            and self._is_live_idle_expired(now_mono)
         ):
             self._sleep_live_conv_to_wake(f"{int(self._live_idle_timeout_sec())}s_idle")
 
@@ -2573,7 +2630,7 @@ class VeloDeskDesk(QtWidgets.QWidget):
             and (now_ts - getattr(self, "_last_standby_kick", 0.0)) >= 3.0
         ):
             self._last_standby_kick = now_ts
-            self._on_relisten_requested()
+            self._on_relisten_requested(reset_idle=False)
         elif (
             not self._live_conv
             and not self._recording
@@ -3005,6 +3062,14 @@ class VeloDeskDesk(QtWidgets.QWidget):
         self.cfg["voice_always_wake"] = bool(checked)
         save_settings(self.cfg)
         self._sync_wake_listener()
+
+    def _on_live_idle_changed(self, idx: int) -> None:
+        if not hasattr(self, "live_idle_combo"):
+            return
+        sec = int(self.live_idle_combo.itemData(idx) or 0)
+        self.cfg["live_idle_timeout_s"] = sec
+        save_settings(self.cfg)
+        self._last_voice_activity_at = time.monotonic()
 
     def _set_live_conv(self, checked: bool) -> None:
         self._live_conv = bool(checked)

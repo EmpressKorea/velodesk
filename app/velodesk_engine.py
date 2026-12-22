@@ -1137,7 +1137,8 @@ def _system_prompt(mode: str, desktop_ctx: str, steer_from: str = "") -> str:
             "'유튜브 들어가야지 / 유튜브 홈으로' = `smart_tv_control(action='open_app', app='youtube')`! "
             "CONTINUOUS TV CONTEXT: If Active Target is Smart TV or the preceding turn controlled the TV, follow-up commands MUST continue controlling the TV (`smart_tv_control`) — NEVER click or open PC Chrome! "
             "NEVER say '잠시만요/해드릴게요' without calling the tool first! Use `remote_device_control` for other IPs, remote VeloDesk PCs, Samsung/Roku TV, Android ADB, Home Assistant, or Wake-on-LAN.\n"
-            "6) Reply naturally and concisely in Korean (1-3 sentences, clean Markdown)."
+            "6) VOICE STT TYPO TOLERANCE: Korean voice STT sometimes mishears English tech/site names phonetically (e.g. 기탑/기타포/기터브/이터브/밑허브 -> 깃허브 GitHub; 벨로/밸로 -> VeloDesk). Resolve obvious phonetic matches against known sites, apps, and workspace aliases directly instead of repeatedly asking.\n"
+            "7) Reply naturally and concisely in Korean (1-3 sentences, clean Markdown)."
         )
     parts = [base, f"Current local time: {now_str}"]
     try:
@@ -1185,7 +1186,8 @@ _STT_PLAY_TYPO2_RE = re.compile(r"틀어\s*져(?=\s*[.!?]*$)", re.I)
 
 
 def _normalize_voice_stt(text: str) -> str:
-    s = _TV_STT_TYPO_RE.sub(lambda m: (" " if m.group(0).startswith(" ") else "") + "TV", text)
+    s = fast_actions.normalize_github_stt(text)
+    s = _TV_STT_TYPO_RE.sub(lambda m: (" " if m.group(0).startswith(" ") else "") + "TV", s)
     s = _YT_STT_TYPO_RE.sub("유튜브", s)
     s = _STT_PLAY_TYPO_RE.sub(r"\1틀어줘", s)
     s = _STT_PLAY_TYPO2_RE.sub("틀어줘", s)

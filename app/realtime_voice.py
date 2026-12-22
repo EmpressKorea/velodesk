@@ -1,14 +1,15 @@
-"""Skydive-grade low-latency streaming voice recognition for OpenSky Desk.
+"""Skydive-grade low-latency streaming voice recognition for VeloDesk.
 
 Architecture (mirrors OpenAI Skydive / Realtime voice pipeline):
   1. Primary: OpenAI GA Realtime Transcription WebSocket
      - Endpoint: wss://api.openai.com/v1/realtime?intent=transcription
-     - Model: gpt-4o-mini-transcribe (near-instant Korean + English, ~$0.003/min)
-     - Turn detection: server-side semantic_vad (eagerness='high') + near_field noise reduction
+     - Model: gpt-4o-transcribe (fallback: gpt-4o-mini-transcribe) with Korean+English domain prompt
+     - Turn detection: server-side semantic_vad (eagerness='auto') + far_field desk-mic noise reduction
+     - Smooth noise-gated soft-AGC lifts quiet desk-distance speech while keeping silence quiet
      - Streams 24 kHz PCM16 50 ms mic chunks live as you speak -> live partial subtitles
-       in the command bar + automatic hands-free completion ~150-250 ms after last word.
-  2. Instant Offline Fallback: Pre-warmed in-RAM faster-whisper (local_files_only=True,
-     zero disk WAV I/O, ~190 ms decode) if network or OpenAI key is unavailable.
+       in the command bar + automatic hands-free completion after last word.
+  2. Instant Offline Fallback: Pre-warmed in-RAM faster-whisper (base int8, local_files_only=True,
+     zero disk WAV I/O) if network or OpenAI key is unavailable.
 """
 from __future__ import annotations
 
@@ -17,6 +18,7 @@ import base64
 from collections import deque
 import json
 import os
+import re
 import threading
 import time
 from pathlib import Path
@@ -27,10 +29,71 @@ import numpy as np
 REALTIME_URL = "wss://api.openai.com/v1/realtime?intent=transcription"
 REALTIME_SAMPLE_RATE = 24000
 LOCAL_SAMPLE_RATE = 16000
+PRIMARY_REALTIME_MODEL = "gpt-4o-transcribe"
+FALLBACK_REALTIME_MODEL = "gpt-4o-mini-transcribe"
+
+_BASE_STT_VOCAB = (
+    "깃허브, GitHub, 벨로데스크, VeloDesk, 헤이 벨로, Hey Velo, "
+    "유튜브, YouTube, 크롬, Chrome, 티비, TV, 구글 티비, 넷플릭스, "
+    "메모장, 계산기, 탐색기, 네이버, 구글, 지메일, 챗지피티, 클로드, 제미나이"
+)
+_STT_PROMPT_CACHE: str = ""
+_STT_PROMPT_TS: float = 0.0
+_STT_VOCAB_TOKENS: set[str] = set()
 
 _LOCAL_MODEL = None
 _LOCAL_MODEL_SIZE = ""
 _LOCAL_LOCK = threading.Lock()
+
+
+def build_stt_prompt() -> str:
+    """Concise Korean+English domain vocabulary prompt for OpenAI Realtime gpt-4o-transcribe."""
+    global _STT_PROMPT_CACHE, _STT_PROMPT_TS, _STT_VOCAB_TOKENS
+    now = time.monotonic()
+    if _STT_PROMPT_CACHE and (now - _STT_PROMPT_TS) < 300.0:
+        return _STT_PROMPT_CACHE
+    extras: list[str] = []
+    try:
+        import workspace_memory
+        idx = workspace_memory.refresh_index(force=False)
+        for s in (idx.get("sites") or [])[:6]:
+            nm = str(s.get("name") or "").strip()
+            if nm and nm not in _BASE_STT_VOCAB:
+                extras.append(nm)
+        for k in list((idx.get("aliases") or {}).keys())[:10]:
+            ks = str(k).strip()
+            if ks and ks not in _BASE_STT_VOCAB:
+                extras.append(ks)
+    except Exception:
+        pass
+    vocab = _BASE_STT_VOCAB + ((", " + ", ".join(extras[:10])) if extras else "")
+    prompt = f"한국어 또는 영어 데스크톱 음성 명령. 주요 단어: {vocab}."
+    _STT_PROMPT_CACHE = prompt
+    _STT_PROMPT_TS = now
+    _STT_VOCAB_TOKENS = {
+        tok.strip().lower()
+        for tok in re.split(r"[,.:·\s]+", vocab)
+        if len(tok.strip()) >= 2
+    }
+    return prompt
+
+
+def is_prompt_echo_hallucination(text: str) -> bool:
+    """Detect if STT echoed its own vocabulary prompt during silence/noise."""
+    raw = (text or "").strip()
+    if not raw:
+        return False
+    if "주요 단어:" in raw or "데스크톱 음성 명령" in raw:
+        return True
+    if raw.count(",") >= 4:
+        parts = [p.strip().lower() for p in raw.split(",") if p.strip()]
+        if len(parts) >= 5:
+            if not _STT_VOCAB_TOKENS:
+                build_stt_prompt()
+            hits = sum(1 for p in parts if any(t in p for t in _STT_VOCAB_TOKENS))
+            if hits / float(len(parts)) >= 0.6:
+                return True
+    return False
 
 
 def load_openai_api_key() -> Optional[str]:
@@ -57,7 +120,7 @@ def load_openai_api_key() -> Optional[str]:
     return None
 
 
-def _get_local_whisper(model_size: str = "tiny"):
+def _get_local_whisper(model_size: str = "base"):
     global _LOCAL_MODEL, _LOCAL_MODEL_SIZE
     from faster_whisper import WhisperModel
 
@@ -82,7 +145,7 @@ def _get_local_whisper(model_size: str = "tiny"):
         return _LOCAL_MODEL
 
 
-def warmup_local_whisper_async(model_size: str = "tiny") -> None:
+def warmup_local_whisper_async(model_size: str = "base") -> None:
     """Pre-load local Whisper in background at app startup so fallback has 0 ms cold start."""
     def _run() -> None:
         try:
@@ -110,7 +173,7 @@ def _resample_pcm16(pcm_bytes: bytes, src_rate: int, dst_rate: int) -> np.ndarra
 def transcribe_pcm_local(
     pcm_bytes: bytes,
     sample_rate: int = 16000,
-    model_size: str = "tiny",
+    model_size: str = "base",
     initial_prompt: str = "",
 ) -> str:
     """Fast in-RAM local faster-whisper decode (~180-250 ms, zero temp files)."""
@@ -149,7 +212,7 @@ def transcribe_pcm_local(
     return " ".join(s.text.strip() for s in segments if s.text.strip()).strip()
 
 
-def transcribe_wav_local(wav_bytes: bytes, model_size: str = "tiny") -> str:
+def transcribe_wav_local(wav_bytes: bytes, model_size: str = "base") -> str:
     """Decode WAV bytes directly in RAM without temp files."""
     import io, wave
 
@@ -165,8 +228,9 @@ def transcribe_wav_local(wav_bytes: bytes, model_size: str = "tiny") -> str:
 
 
 class RealtimeVoiceSession:
-    """Streams live 24 kHz PCM16 audio to OpenAI Realtime Transcription (gpt-4o-mini-transcribe
-    + semantic_vad), emitting live partial text and auto-completing when the speaker finishes.
+    """Streams live 24 kHz PCM16 audio to OpenAI Realtime Transcription (gpt-4o-transcribe
+    + semantic_vad + far_field noise reduction + noise-gated desk soft-AGC), emitting live
+    partial text and auto-completing when the speaker finishes.
     Falls back cleanly to pre-warmed local faster-whisper if the WebSocket cannot connect.
     """
 
@@ -175,9 +239,9 @@ class RealtimeVoiceSession:
         on_partial: Callable[[str], None],
         on_final: Callable[[str, str], None],
         on_status: Optional[Callable[[str], None]] = None,
-        language: str = "ko",
-        fallback_model: str = "tiny",
-        idle_timeout_s: float = 18.0,
+        language: str = "auto",
+        fallback_model: str = "base",
+        idle_timeout_s: float = 180.0,
     ):
         self._on_partial = on_partial
         self._on_final = on_final
@@ -202,10 +266,42 @@ class RealtimeVoiceSession:
         self._speech_started = False
         self._started_at = 0.0
         self._partial_buf = ""
+        # Smooth noise-gated soft-AGC state for desk-distance microphones
+        self._agc_noise_floor = 0.0014
+        self._agc_gain = 1.0
+
+    def _apply_desk_agc(self, chunk: bytes) -> bytes:
+        """Gently boost quiet desk-distance speech while keeping room silence un-amplified
+        and close-mic speech completely undistorted (soft tanh limiter, zero clipping)."""
+        arr = np.frombuffer(chunk, dtype=np.int16)
+        if arr.size == 0:
+            return chunk
+        x = arr.astype(np.float32) / 32768.0
+        rms = float(np.sqrt(np.mean(x * x)))
+        speech_gate = max(0.0040, self._agc_noise_floor * 2.4)
+        if rms < speech_gate:
+            self._agc_noise_floor = 0.96 * self._agc_noise_floor + 0.04 * max(0.0003, rms)
+            target_gain = 1.0
+            alpha = 0.08
+        else:
+            target_gain = min(4.5, max(1.0, 0.090 / max(rms, 1e-4)))
+            alpha = 0.35 if target_gain > self._agc_gain else 0.45
+        self._agc_gain = (1.0 - alpha) * self._agc_gain + alpha * target_gain
+        if self._agc_gain <= 1.03:
+            return chunk
+        y = x * self._agc_gain
+        peak = float(np.max(np.abs(y)))
+        if peak > 0.72:
+            y = np.tanh(y * 1.15) / np.tanh(1.15) * 0.85
+        return np.clip(np.rint(y * 32767.0), -32767, 32767).astype(np.int16).tobytes()
 
     @property
     def is_alive(self) -> bool:
         return bool(self._thread is not None and self._thread.is_alive() and not self._closed)
+
+    @property
+    def speech_started(self) -> bool:
+        return bool(self._speech_started)
 
     def start(self) -> bool:
         key = load_openai_api_key()
@@ -220,6 +316,8 @@ class RealtimeVoiceSession:
         self._partial_buf = ""
         self._all_pcm = deque()
         self._pcm_bytes = 0
+        self._agc_noise_floor = 0.0014
+        self._agc_gain = 1.0
         self._thread = threading.Thread(
             target=self._run_thread, args=(key,), name="opensky-realtime-stt", daemon=True
         )
@@ -229,6 +327,7 @@ class RealtimeVoiceSession:
     def feed_pcm(self, chunk: bytes) -> None:
         if self._closed or not chunk:
             return
+        chunk = self._apply_desk_agc(chunk)
         with self._lock:
             self._all_pcm.append(chunk)
             self._pcm_bytes += len(chunk)
@@ -325,31 +424,35 @@ class RealtimeVoiceSession:
             ) as ws:
                 # Wait for session.created
                 await asyncio.wait_for(ws.recv(), timeout=5)
-                cfg = {
-                    "type": "session.update",
-                    "session": {
-                        "type": "transcription",
-                        "audio": {
-                            "input": {
-                                "format": {"type": "audio/pcm", "rate": REALTIME_SAMPLE_RATE},
-                                "noise_reduction": {"type": "near_field"},
-                                "transcription": (
-                                    {"model": "gpt-4o-mini-transcribe", "language": self._language}
-                                    if self._language and self._language != "auto"
-                                    else {"model": "gpt-4o-mini-transcribe"}
-                                ),
-                                "turn_detection": {
-                                    "type": "semantic_vad",
-                                    "eagerness": "high",
-                                },
-                            }
+                stt_prompt = build_stt_prompt()
+                upd = None
+                for stt_model in (PRIMARY_REALTIME_MODEL, FALLBACK_REALTIME_MODEL):
+                    tx_cfg: dict = {"model": stt_model, "prompt": stt_prompt}
+                    if self._language and self._language != "auto":
+                        tx_cfg["language"] = self._language
+                    cfg = {
+                        "type": "session.update",
+                        "session": {
+                            "type": "transcription",
+                            "audio": {
+                                "input": {
+                                    "format": {"type": "audio/pcm", "rate": REALTIME_SAMPLE_RATE},
+                                    "noise_reduction": {"type": "far_field"},
+                                    "transcription": tx_cfg,
+                                    "turn_detection": {
+                                        "type": "semantic_vad",
+                                        "eagerness": "auto",
+                                    },
+                                }
+                            },
                         },
-                    },
-                }
-                await ws.send(json.dumps(cfg))
-                upd = json.loads(await asyncio.wait_for(ws.recv(), timeout=5))
-                if upd.get("type") == "error":
-                    raise RuntimeError(str(upd.get("error")))
+                    }
+                    await ws.send(json.dumps(cfg))
+                    upd = json.loads(await asyncio.wait_for(ws.recv(), timeout=5))
+                    if upd.get("type") != "error":
+                        break
+                if upd is None or upd.get("type") == "error":
+                    raise RuntimeError(str((upd or {}).get("error")))
 
                 self._connected = True
                 # Flush any pre-connect audio chunks so opening syllables are never dropped!
@@ -432,6 +535,8 @@ class RealtimeVoiceSession:
                                     pass
                         elif etype == "conversation.item.input_audio_transcription.completed":
                             transcript = str(ev.get("transcript") or self._partial_buf).strip()
+                            if is_prompt_echo_hallucination(transcript):
+                                transcript = ""
                             stop_sender.set()
                             self._emit_final_once(transcript, "")
                             return

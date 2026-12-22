@@ -120,6 +120,8 @@ SITE_ALIASES: dict[str, tuple[str, str]] = {
     "클로드": ("Claude", "https://claude.ai"),
     "제미나이": ("Gemini", "https://gemini.google.com"),
     "깃허브": ("GitHub", "https://github.com"),
+    "깃헙": ("GitHub", "https://github.com"),
+    "기터브": ("GitHub", "https://github.com"),
     "github": ("GitHub", "https://github.com"),
     "넷플릭스": ("Netflix", "https://www.netflix.com"),
     "넷플": ("Netflix", "https://www.netflix.com"),
@@ -245,10 +247,25 @@ def capture_desktop_context(max_windows: int = 6) -> str:
         return ""
 
 
+def normalize_github_stt(text: str) -> str:
+    """Fix common Korean phonetic STT mishearings of '깃허브' (GitHub) without touching guitar music."""
+    s = text or ""
+    if re.search(r"(?:기타\s*(?:음악|연주|곡|노래|솔로|코드|치|학원|클래식|어쿠스틱))", s):
+        return s
+    s = re.sub(r"(?:기터브|기터부|깃허부|깃합|깃탑|기탑이|기탑|기타포|기타부|기허브|히합부)", "깃허브", s)
+    s = re.sub(
+        r"(?:^|\s)(?:밑\s*허브|이\s*터브|이터브|밑허브)(?=\s|$|[가-힣])",
+        lambda m: (" " if m.group(0).startswith(" ") else "") + "깃허브",
+        s,
+    )
+    s = re.sub(r"우리\s*기타\s*(?:사이트|페이지|웹|홈페이지|열어)", lambda m: m.group(0).replace("기타", "깃허브"), s)
+    return s
+
+
 def parse_fast_intent(text: str, mode: str = "act", active_target: str = "") -> Optional[dict]:
     """Pure, testable intent parser. Returns a structured fast action dict or None (defer to AI).
     When active_target == 'tv', NEVER hijack media/YouTube/volume/directional commands to PC!"""
-    raw = (text or "").strip()
+    raw = normalize_github_stt((text or "").strip())
     if not raw or len(raw) > 85:
         return None
     clean = re.sub(r"[.!?~]+$", "", raw).strip()
@@ -377,12 +394,25 @@ def parse_fast_intent(text: str, mode: str = "act", active_target: str = "") -> 
             if q and not any(h in q.lower() for h in YT_CURATION_HINTS):
                 return {"kind": "youtube_play", "query": q, "label": f"PC YouTube 재생 · {q}"}
 
-    # 7. Instant Site or App Open ("크롬 열어줘", "메모장 켜줘", "유튜브 열어줘", "open notepad")
-    m = re.match(r"^(?:open|launch|start)\s+(.+)$", low)
+    # 7. Instant Site or App Open ("크롬 열어줘", "메모장 켜줘", "깃허브 사이트 열어달라고", "open notepad")
+    m = re.match(r"^(?:open|launch|start)\s+(.+?)(?:\s+please)?$", low)
     if not m:
-        m = re.match(r"^(?:(?:컴퓨터|컴|피씨|pc)(?:에서|에|로)?\s+)?(.+?)\s*(?:열어줘|열어|켜줘|켜|실행해줘|실행해|실행|띄워줘|띄워)$", low)
+        m = re.match(
+            r"^(?:(?:컴퓨터|컴|피씨|pc)(?:에서|에|로)?\s+)?(.+?)\s*"
+            r"(?:열어\s*달라고|열어\s*달라|열어\s*줄라고|열어\s*주세요|열어\s*줘요|열어\s*줘|열어\s*봐|열어\s*라|열어|"
+            r"켜\s*달라고|켜\s*주세요|켜\s*줘|켜|"
+            r"실행해\s*줘|실행해|실행|"
+            r"띄워\s*달라고|띄워\s*줘|띄워|"
+            r"들어가\s*줘|들어가)$",
+            low,
+        )
     if m:
-        target = re.sub(r"(?:좀|을|를|앱|프로그램|창)$", "", m.group(1).strip()).strip()
+        target = m.group(1).strip()
+        for _ in range(3):
+            nt = re.sub(r"\s*(?:좀|을|를|이|가|은|는|앱|프로그램|창|사이트|페이지|웹사이트|웹|홈페이지|레포|리포지토리|주소)$", "", target).strip()
+            if nt == target:
+                break
+            target = nt
         if tv_sticky and target in ("유튜브", "유투브", "youtube", "넷플릭스", "넷플", "netflix"):
             return None
         if target in SITE_ALIASES:

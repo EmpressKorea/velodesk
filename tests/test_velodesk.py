@@ -271,6 +271,51 @@ def test_verified_success_only_learning() -> None:
     print("PASS test_verified_success_only_learning")
 
 
+def test_desk_agc_github_stt_and_prompt_echo_guard() -> None:
+    import numpy as np
+    import realtime_voice as rv
+    import speech_filter as sf
+
+    # 1. Soft-AGC lifts quiet desk-distance speech without amplifying room silence
+    rng = np.random.default_rng(7)
+    sess = rv.RealtimeVoiceSession(on_partial=lambda _s: None, on_final=lambda _t, _e: None)
+    sil = (rng.normal(0.0, 0.0012, size=1200) * 32767).astype(np.int16).tobytes()
+    for _ in range(5):
+        sess._apply_desk_agc(sil)
+    assert sess._agc_gain <= 1.05, sess._agc_gain
+    quiet = (np.sin(np.linspace(0, 20, 1200)) * 0.015 * 32767).astype(np.int16).tobytes()
+    out = quiet
+    for _ in range(5):
+        out = sess._apply_desk_agc(quiet)
+    in_rms = float(np.sqrt(np.mean((np.frombuffer(quiet, dtype=np.int16).astype(np.float32) / 32768.0) ** 2)))
+    out_rms = float(np.sqrt(np.mean((np.frombuffer(out, dtype=np.int16).astype(np.float32) / 32768.0) ** 2)))
+    assert out_rms > in_rms * 2.5, (in_rms, out_rms)
+
+    # 2. GitHub voice phrases & phonetic STT mishearings open GitHub without touching guitar music
+    for phrase in (
+        "깃허브 열어줘",
+        "깃허브 사이트 열어달라고",
+        "기터브 좀 열어줘",
+        "이 터브 좀 열어달라고.",
+        "밑 허브 사이트 열어줄라고.",
+        "Open GitHub please",
+    ):
+        res = fast_actions.parse_fast_intent(phrase)
+        assert res is not None and res["kind"] == "open_url" and "github.com" in res["url"], (phrase, res)
+    assert fast_actions.normalize_github_stt("기타 음악 틀어줘") == "기타 음악 틀어줘"
+
+    # 3. Prompt echo & foreign static blocked; pending clarification reply allowed
+    assert not sf.evaluate_addressed_speech("주요 단어: 깃허브, GitHub, 벨로데스크, 유튜브, 크롬, 티비", allow_local_llm=False).allow
+    assert not sf.evaluate_addressed_speech("何なのか。", allow_local_llm=False).allow
+    assert sf.evaluate_addressed_speech(
+        "기타포",
+        last_ai_text="정확한 이름을 알려주시면 바로 열어드릴게요.",
+        peak_level=0.05,
+        allow_local_llm=False,
+    ).allow
+    print("PASS test_desk_agc_github_stt_and_prompt_echo_guard")
+
+
 if __name__ == "__main__":
     test_fast_actions_parser()
     test_multi_router_catalog_and_config()
@@ -282,4 +327,5 @@ if __name__ == "__main__":
     test_korean_stt_homophones_and_sticky_tv_context()
     test_workspace_memory_indexing_and_redaction()
     test_verified_success_only_learning()
+    test_desk_agc_github_stt_and_prompt_echo_guard()
     print("ALL VELODESK TESTS PASSED")

@@ -24,8 +24,8 @@ import speech_filter
 import win_native
 
 _SAMPLE_RATE = 16000
-_INITIAL_PROMPT = "헤이 벨로, 헤이 밸로, Hey Velo"
-_MIN_WAKE_PEAK_RMS = 0.0115
+_INITIAL_PROMPT = "헤이 벨로, 헤이 밸로, 벨로데스크, Hey Velo, 깃허브, 유튜브, 티비"
+_MIN_WAKE_PEAK_RMS = 0.0056
 
 _WINMM = None
 if os.name == "nt":
@@ -88,11 +88,11 @@ class WakeWordListener:
         self,
         on_wake: Callable[[str], None],
         is_busy: Callable[[], bool],
-        model_size: str = "tiny",
+        model_size: str = "base",
     ) -> None:
         self._on_wake = on_wake
         self._is_busy = is_busy
-        self._model_size = model_size or "tiny"
+        self._model_size = model_size or "base"
         self._enabled = False
         self._paused = False
         self._stop_ev = threading.Event()
@@ -218,9 +218,10 @@ class WakeWordListener:
         if now - self._last_trigger_at < 2.0:
             return
 
-        # Adaptive speech onset threshold: filters quiet distant TV/room chatter (<0.0115) while catching desk '헤이 벨로'
-        start_thr = max(_MIN_WAKE_PEAK_RMS, min(0.032, self._noise_floor * 3.8))
-        keep_thr = max(0.0055, min(0.018, self._noise_floor * 2.2))
+        # Adaptive speech onset threshold: catches normal desk-distance '헤이 벨로' (~0.006+)
+        # while ignoring quiet room floor (~0.001-0.003) and loud ambient rumble via adaptive floor
+        start_thr = max(_MIN_WAKE_PEAK_RMS, min(0.026, self._noise_floor * 3.2))
+        keep_thr = max(0.0030, min(0.014, self._noise_floor * 1.85))
 
         if not self._in_speech:
             # Smoothly track ambient room noise floor while quiet
@@ -248,8 +249,8 @@ class WakeWordListener:
                     self._silence_since = now
             sil_dur = (now - self._silence_since) if self._silence_since > 0.0 else 0.0
 
-            # Flush burst when speaker pauses (~0.55s silence so "헤이 벨로" never splits!) or clip reaches 3.0s
-            if (dur >= 0.45 and sil_dur >= 0.55) or dur >= 3.0:
+            # Flush burst when speaker pauses (~0.60s silence so "헤이 벨로, 깃허브 열어줘" never splits!) or clip reaches 3.4s
+            if (dur >= 0.45 and sil_dur >= 0.60) or dur >= 3.4:
                 pcm = b"".join(self._burst_chunks)
                 self._burst_chunks.clear()
                 self._in_speech = False

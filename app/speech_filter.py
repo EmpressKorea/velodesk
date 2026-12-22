@@ -98,16 +98,16 @@ STOP_CMD_RE = re.compile(
 # Clear direct commands / requests aimed at a desktop & TV assistant (0ms instant pass)
 DIRECT_COMMAND_RE = re.compile(
     r"(?:"
-    r"틀어\s*줘|틀어\s*져|틀어\s*봐|틀어|풀어\s*줘|열어\s*줘|열어|켜\s*줘|꺼\s*줘|꺼\s*놔|꺼\s*놓고|끄라고|끄고|닫아\s*줘|찾아\s*줘|검색해\s*줘|검색해|"
+    r"틀어\s*줘|틀어\s*져|틀어\s*봐|틀어|풀어\s*줘|열어\s*줘|열어\s*달라|열어\s*줄라|열어\s*봐|열어|켜\s*줘|켜\s*달라|꺼\s*줘|꺼\s*놔|꺼\s*놓고|끄라고|끄고|닫아\s*줘|찾아\s*줘|검색해\s*줘|검색해|"
     r"알려\s*줘|보여\s*줘|해\s*줘|바꿔\s*줘|바꿔|옮겨\s*줘|올려\s*줘|내려\s*줘|줄여\s*줘|키워\s*줘|돌려\s*줘|이동해|이동|"
     r"읽어\s*줘|요약해\s*줘|번역해\s*줘|설명해\s*줘|정리해\s*줘|저장해\s*줘|복사해\s*줘|적어\s*줘|"
     r"재생해\s*줘|멈춰\s*줘|지워\s*줘|만들어\s*줘|고쳐\s*줘|확인해\s*줘|분석해\s*줘|비교해\s*줘|들어가|"
-    r"유튜브|유투브|넷플릭스|넷플|디즈니|티빙|쿠팡플레이|웨이브|크롬|메모장|계산기|깃허브|컴퓨터|피씨|노트북|"
+    r"유튜브|유투브|넷플릭스|넷플|디즈니|티빙|쿠팡플레이|웨이브|크롬|메모장|계산기|깃허브|깃헙|기터브|깃탑|사이트|홈페이지|레포|컴퓨터|피씨|노트북|"
     r"구글\s*티비|애플\s*티비|거실\s*티비|티비|키비|삐삐|기비|다비|디비|텔레비전|페어링|핀\s*코드|리모컨|"
     r"오른쪽|왼쪽|위로|아래로|밑으로|뒤로|앞으로|돌아가|이전으로|기존으로|기전으로|이전\s*화면|홈으로|일시정지|음소거|볼륨|다음\s*곡|이전\s*곡|스크린샷|캡처|화면|선택|"
     r"첫\s*번째|두\s*번째|세\s*번째|네\s*번째|다섯\s*번째|처음\s*거|말고|들어\s*줘|다른\s*거|다른\s*걸로|자막|현악기|클래식|노래|음악|영상|크게|작게|"
     r"안\s*돼|작동.*안|못\s*알아|"
-    r"\b(?:open|play|search|close|pause|mute|volume|click|scroll|translate|summarize|youtube|netflix|tv)\b"
+    r"\b(?:open|play|search|close|pause|mute|volume|click|scroll|translate|summarize|youtube|netflix|github|tv)\b"
     r")",
     re.I,
 )
@@ -300,6 +300,19 @@ def _looks_like_pending_pin(text: str, last_ai_text: str) -> bool:
     return bool(re.fullmatch(r"[A-Za-z0-9]{4,8}", compact))
 
 
+def _looks_like_pending_clarification_answer(text: str, last_ai_text: str) -> bool:
+    """When the assistant JUST asked a clarifying question, allow a concise reply immediately."""
+    if not last_ai_text or not text or len(text) > 40:
+        return False
+    return bool(
+        last_ai_text.strip().endswith("?")
+        or re.search(r"(?:알려\s*주시면|말씀해\s*주세요|말해주시면|어떤\s*걸|어느\s*사이트|인가요|걸까요|맞나요)", last_ai_text)
+    )
+
+
+_FOREIGN_NOISE_RE = re.compile(r"^[\u3040-\u30ff\u4e00-\u9fff\u3000-\u303f\s.,!?~]+$")
+
+
 def evaluate_addressed_speech(
     text: str,
     *,
@@ -324,9 +337,15 @@ def evaluate_addressed_speech(
     if STOP_CMD_RE.match(raw):
         return FilterDecision(True, raw, "종료 명령", "layer2_direct", 0)
 
-    # Guard against STT silence hallucinations and own TTS echo even on direct turns
-    if STT_HALLUCINATION_RE.match(raw) or raw.count(",") >= 6:
-        return FilterDecision(False, "", "TV/자막 오인식 차단", "layer1_noise", 0)
+    # Guard against STT silence hallucinations, prompt echoes, foreign static, and own TTS echo
+    if STT_HALLUCINATION_RE.match(raw) or raw.count(",") >= 6 or _FOREIGN_NOISE_RE.match(raw):
+        return FilterDecision(False, "", "TV/자막/잡음 오인식 차단", "layer1_noise", 0)
+    try:
+        import realtime_voice
+        if realtime_voice.is_prompt_echo_hallucination(raw):
+            return FilterDecision(False, "", "STT 프롬프트 오인식 차단", "layer1_noise", 0)
+    except Exception:
+        pass
 
     if _looks_like_tts_echo(raw, last_ai_text):
         return FilterDecision(False, "", "자체 음성 에코 차단", "layer1_echo", 0)
@@ -353,8 +372,7 @@ def evaluate_addressed_speech(
         return FilterDecision(False, "", "짧은 추임새/잡음 무시", "layer1_noise", 0)
 
     # Very quiet ambient / silence hallucination during continuous background listening
-    # (Allow natural quiet speech >=0.042 while blocking room-noise hallucinations <=0.03)
-    if is_continuous and not has_wake and 0.0 < peak_level < 0.042:
+    if is_continuous and not has_wake and 0.0 < peak_level < 0.028:
         return FilterDecision(False, "", f"무음/배경 잡음 무시 (level={peak_level:.2f})", "layer1_distance", 0)
 
     # Explicit phone call / human-to-human greeting
@@ -367,6 +385,9 @@ def evaluate_addressed_speech(
 
     if _looks_like_pending_pin(raw, last_ai_text):
         return FilterDecision(True, raw, "TV 페어링 코드 응답", "layer2_direct", 0)
+
+    if _looks_like_pending_clarification_answer(raw, last_ai_text):
+        return FilterDecision(True, raw, "AI 확인 질문 응답", "layer2_direct", 0)
 
     if DIRECT_COMMAND_RE.search(raw):
         return FilterDecision(True, raw, "직접 명령 인식", "layer2_direct", 0)
