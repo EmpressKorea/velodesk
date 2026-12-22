@@ -245,8 +245,9 @@ def capture_desktop_context(max_windows: int = 6) -> str:
         return ""
 
 
-def parse_fast_intent(text: str, mode: str = "act") -> Optional[dict]:
-    """Pure, testable intent parser. Returns a structured fast action dict or None (defer to AI)."""
+def parse_fast_intent(text: str, mode: str = "act", active_target: str = "") -> Optional[dict]:
+    """Pure, testable intent parser. Returns a structured fast action dict or None (defer to AI).
+    When active_target == 'tv', NEVER hijack media/YouTube/volume/directional commands to PC!"""
     raw = (text or "").strip()
     if not raw or len(raw) > 85:
         return None
@@ -260,13 +261,19 @@ def parse_fast_intent(text: str, mode: str = "act") -> Optional[dict]:
     if re.search(r"(?:티비|티브이|티뷔|텔레비전|거실|안방|구글\s*티비|애플\s*티비|스마트\s*티비|리모컨|\btv\b|google\s*tv|apple\s*tv|(?:키비|삐삐|기비|티피|띠비|다비|디비|팁이)\s*(?:에서|에|로|가|는)?\s*(?:유튜브|유투브|넷플릭스|넷플|디즈니|티빙|쿠팡|소리|볼륨|꺼|켜|틀어|바꿔|앞으로|뒤로|이전|홈)|원격|서브\s*컴|다른\s*(?:컴|피씨|기기|ip)|홈\s*어시스턴트|\b\d{1,3}(?:\.\d{1,3}){3}\b)", clean, re.I):
         return None
 
-    if re.search(r"^(?:이전|앞|먼저|전에|중복|겹친|두\s*개).*(?:유튜브|유투브|곡|노래|음악|영상|거|탭).*(?:닫아|꺼|끄|종료|없애)", clean) or re.search(
-        r"^(?:이전\s*거|이전거|이전\s*탭|앞에\s*거)\s*(?:닫아줘|닫아|꺼줘|꺼|종료해줘|끄기|끄자)[\s.!?]*$", clean
-    ):
-        return {"kind": "youtube_close_prev", "label": "이전 유튜브 탭 닫기"}
-    if re.search(r"^(?:(?:컴퓨터|컴|피씨|pc|크롬)\s*(?:에서|에|의)?\s*)?(?:유튜브|유투브|음악|노래|배경음악|bgm)(?:는|은|를|도)?\s*(?:다\s*|전부\s*)?(?:꺼줘|꺼|꺼놔|꺼놓고|끄라고|닫아줘|닫아|종료해줘|종료|멈춰줘)[\s.!?]*$", clean, re.I) or re.search(
-        r"^(?:컴퓨터|컴|피씨|pc)(?:에서|에)\s*(?:들으면|틀면|재생하면)\s*안\s*돼[\s.!?]*$", clean, re.I
-    ):
+    explicit_pc = bool(re.search(r"(?:컴퓨터|컴에서|컴으로|피씨|\bpc\b|크롬|브라우저|노트북|데스크탑|데스크톱|윈도우)", clean, re.I))
+    tv_sticky = (active_target == "tv") and (not explicit_pc)
+
+    if not tv_sticky:
+        if re.search(r"^(?:이전|앞|먼저|전에|중복|겹친|두\s*개).*(?:유튜브|유투브|곡|노래|음악|영상|거|탭).*(?:닫아|꺼|끄|종료|없애)", clean) or re.search(
+            r"^(?:이전\s*거|이전거|이전\s*탭|앞에\s*거)\s*(?:닫아줘|닫아|꺼줘|꺼|종료해줘|끄기|끄자)[\s.!?]*$", clean
+        ):
+            return {"kind": "youtube_close_prev", "label": "이전 유튜브 탭 닫기"}
+        if re.search(r"^(?:(?:컴퓨터|컴|피씨|pc|크롬)\s*(?:에서|에|의)?\s*)?(?:유튜브|유투브|음악|노래|배경음악|bgm)(?:는|은|를|도)?\s*(?:다\s*|전부\s*)?(?:꺼줘|꺼|꺼놔|꺼놓고|끄라고|닫아줘|닫아|종료해줘|종료|멈춰줘)[\s.!?]*$", clean, re.I) or re.search(
+            r"^(?:컴퓨터|컴|피씨|pc)(?:에서|에)\s*(?:들으면|틀면|재생하면)\s*안\s*돼[\s.!?]*$", clean, re.I
+        ):
+            return {"kind": "youtube_close_all", "label": "PC 유튜브 탭 닫기"}
+    elif explicit_pc and re.search(r"(?:유튜브|유투브|음악|노래|bgm).*(?:꺼|닫아|종료|멈춰)", clean, re.I):
         return {"kind": "youtube_close_all", "label": "PC 유튜브 탭 닫기"}
 
     # Never hijack compound multi-step instructions
@@ -280,30 +287,31 @@ def parse_fast_intent(text: str, mode: str = "act") -> Optional[dict]:
         if 1 <= len(target) <= 30:
             return {"kind": "guide", "target": target, "label": f"화면 안내 · {target}"}
 
-    # 2. Instant Volume / Media controls
-    if re.search(r"^(?:소리|볼륨|음량)\s*(?:키워|올려|크게|높여)(?:\s*(?:해줘|줘|주세요))?$|^volume\s*up$", low):
-        return {"kind": "volume", "dir": "up", "steps": 5, "label": "볼륨 올리기"}
-    if re.search(r"^(?:소리|볼륨|음량)\s*(?:줄여|낮춰|작게|내려)(?:\s*(?:해줘|줘|주세요))?$|^volume\s*down$", low):
-        return {"kind": "volume", "dir": "down", "steps": 5, "label": "볼륨 줄이기"}
-    if re.search(r"^(?:음소거|소리\s*꺼|볼륨\s*꺼|조용히|mute|unmute)(?:\s*(?:해줘|해|줘|주세요))?$", low):
-        return {"kind": "volume", "dir": "mute", "steps": 1, "label": "음소거 전환"}
-    if re.search(r"^(?:음악|영상|재생)\s*(?:멈춰|정지|일시정지|재생|틀어)(?:\s*(?:해줘|줘|주세요))?$|^(?:play|pause)\b$", low):
-        return {"kind": "media", "action": "play_pause", "label": "재생 / 일시정지"}
-    if re.search(r"^(?:다음\s*곡|다음\s*노래|next\s*track)(?:\s*(?:틀어줘|틀어|줘|주세요))?$", low):
-        return {"kind": "media", "action": "next", "label": "다음 곡"}
-    if re.search(r"^(?:이전\s*곡|이전\s*노래|prev(?:ious)?\s*track)(?:\s*(?:틀어줘|틀어|줘|주세요))?$", low):
-        return {"kind": "media", "action": "prev", "label": "이전 곡"}
+    # 2. Instant Volume / Media controls (defer to TV agent when Smart TV is active!)
+    if not tv_sticky:
+        if re.search(r"^(?:소리|볼륨|음량)\s*(?:키워|올려|크게|높여)(?:\s*(?:해줘|줘|주세요))?$|^volume\s*up$", low):
+            return {"kind": "volume", "dir": "up", "steps": 5, "label": "볼륨 올리기"}
+        if re.search(r"^(?:소리|볼륨|음량)\s*(?:줄여|낮춰|작게|내려)(?:\s*(?:해줘|줘|주세요))?$|^volume\s*down$", low):
+            return {"kind": "volume", "dir": "down", "steps": 5, "label": "볼륨 줄이기"}
+        if re.search(r"^(?:음소거|소리\s*꺼|볼륨\s*꺼|조용히|mute|unmute)(?:\s*(?:해줘|해|줘|주세요))?$", low):
+            return {"kind": "volume", "dir": "mute", "steps": 1, "label": "음소거 전환"}
+        if re.search(r"^(?:음악|영상|재생)\s*(?:멈춰|정지|일시정지|재생|틀어)(?:\s*(?:해줘|줘|주세요))?$|^(?:play|pause)\b$", low):
+            return {"kind": "media", "action": "play_pause", "label": "재생 / 일시정지"}
+        if re.search(r"^(?:다음\s*곡|다음\s*노래|next\s*track)(?:\s*(?:틀어줘|틀어|줘|주세요))?$", low):
+            return {"kind": "media", "action": "next", "label": "다음 곡"}
+        if re.search(r"^(?:이전\s*곡|이전\s*노래|prev(?:ious)?\s*track)(?:\s*(?:틀어줘|틀어|줘|주세요))?$", low):
+            return {"kind": "media", "action": "prev", "label": "이전 곡"}
 
-    # 3. Instant Window Controls & Tiling
-    if re.search(r"^(?:이\s*창|현재\s*창|창)?\s*(?:최대화|크게)(?:\s*(?:해줘|해|줘|주세요))?$|^maximize(?:\s+window)?$", low):
+    # 3. Instant Window Controls & Tiling (require explicit window/tile terms so bare '오른쪽으로/내려/크게' NEVER hijack TV D-pad or volume!)
+    if re.search(r"^(?:(?:이\s*창|현재\s*창|창)\s*(?:최대화|크게)|최대화)(?:\s*(?:해줘|해|줘|주세요))?$|^maximize(?:\s+window)?$", low):
         return {"kind": "window", "op": "maximize", "label": "창 최대화"}
-    if re.search(r"^(?:이\s*창|현재\s*창|창)?\s*(?:최소화|내려)(?:\s*(?:해줘|해|줘|주세요))?$|^minimize(?:\s+window)?$", low):
+    if re.search(r"^(?:(?:이\s*창|현재\s*창|창)\s*(?:최소화|내려)|최소화)(?:\s*(?:해줘|해|줘|주세요))?$|^minimize(?:\s+window)?$", low):
         return {"kind": "window", "op": "minimize", "label": "창 최소화"}
-    if re.search(r"^(?:이\s*창|현재\s*창|창)?\s*(?:복원|원래대로)(?:\s*(?:해줘|해|줘|주세요))?$|^restore(?:\s+window)?$", low):
+    if re.search(r"^(?:(?:이\s*창|현재\s*창|창)\s*(?:복원|원래대로)|창\s*복원)(?:\s*(?:해줘|해|줘|주세요))?$|^restore(?:\s+window)?$", low):
         return {"kind": "window", "op": "restore", "label": "창 복원"}
-    if re.search(r"^(?:이\s*창|현재\s*창|창)?\s*(?:왼쪽으로|왼쪽\s*반|좌측\s*정렬)(?:\s*(?:해줘|해|줘|주세요))?$|^snap\s+left$", low):
+    if re.search(r"^(?:(?:이\s*창|현재\s*창|창)\s*(?:왼쪽으로|왼쪽\s*반|좌측\s*정렬)|왼쪽\s*반|좌측\s*정렬)(?:\s*(?:해줘|해|줘|주세요))?$|^snap\s+left$", low):
         return {"kind": "hotkey", "key": "win+left", "label": "창 왼쪽 정렬"}
-    if re.search(r"^(?:이\s*창|현재\s*창|창)?\s*(?:오른쪽으로|오른쪽\s*반|우측\s*정렬)(?:\s*(?:해줘|해|줘|주세요))?$|^snap\s+right$", low):
+    if re.search(r"^(?:(?:이\s*창|현재\s*창|창)\s*(?:오른쪽으로|오른쪽\s*반|우측\s*정렬)|오른쪽\s*반|우측\s*정렬)(?:\s*(?:해줘|해|줘|주세요))?$|^snap\s+right$", low):
         return {"kind": "hotkey", "key": "win+right", "label": "창 오른쪽 정렬"}
     if re.search(r"^(?:이전\s*창|창\s*전환|다음\s*창)(?:\s*(?:해줘|해|줘|주세요))?$|^switch\s+window$", low):
         return {"kind": "hotkey", "key": "alt+tab", "label": "창 전환"}
@@ -340,10 +348,13 @@ def parse_fast_intent(text: str, mode: str = "act") -> Optional[dict]:
 
 
     # 6. Instant Web Search ("구글에서 X 검색해줘", "네이버에서 X 검색", "유튜브에서 X 찾아줘")
+    # When Smart TV is active, YouTube search MUST defer to Smart TV — NEVER open PC Chrome!
     m = re.match(r"^(구글|네이버|유튜브|유투브|google|naver|youtube)(?:에서|에)?\s+(.+?)\s*(?:검색해줘|검색해|검색|찾아줘|찾아|search)$", clean, re.I)
     if m:
         eng, q = m.group(1).lower(), m.group(2).strip()
         if q:
+            if tv_sticky and eng in ("유튜브", "유투브", "youtube"):
+                return None
             enc = urllib.parse.quote_plus(q)
             if eng in ("네이버", "naver"):
                 url = f"https://search.naver.com/search.naver?query={enc}"
@@ -354,16 +365,17 @@ def parse_fast_intent(text: str, mode: str = "act") -> Optional[dict]:
             return {"kind": "open_url", "url": url, "use_mesh": (mode == "mesh"), "label": f"{m.group(1)} 검색 · {q}"}
 
     # 6b. Instant Direct YouTube Play for specific song/video titles ("유튜브에서 아이유 밤편지 틀어줘")
-    # Semantic / curated requests ("최신/유명한/영어/추천") intentionally defer to Skydive Turbo (~1.5s)!
-    m_yt = re.match(
-        r"^(?:(?:컴퓨터|컴|피씨|pc|크롬|브라우저)(?:에서|에|로)?\s*)?(?:유튜브|유투브|youtube)(?:에서|에)?\s+(.+?)\s*(?:틀어줘|틀어|재생해줘|재생해|재생|켜줘)$",
-        clean,
-        re.I,
-    )
-    if m_yt:
-        q = m_yt.group(1).strip()
-        if q and not any(h in q.lower() for h in YT_CURATION_HINTS):
-            return {"kind": "youtube_play", "query": q, "label": f"PC YouTube 재생 · {q}"}
+    # When Smart TV is active (and user didn't say PC/Chrome), defer to Smart TV instead of opening PC Chrome!
+    if not tv_sticky:
+        m_yt = re.match(
+            r"^(?:(?:컴퓨터|컴|피씨|pc|크롬|브라우저)(?:에서|에|로)?\s*)?(?:유튜브|유투브|youtube)(?:에서|에)?\s+(.+?)\s*(?:틀어줘|틀어|재생해줘|재생해|재생|켜줘)$",
+            clean,
+            re.I,
+        )
+        if m_yt:
+            q = m_yt.group(1).strip()
+            if q and not any(h in q.lower() for h in YT_CURATION_HINTS):
+                return {"kind": "youtube_play", "query": q, "label": f"PC YouTube 재생 · {q}"}
 
     # 7. Instant Site or App Open ("크롬 열어줘", "메모장 켜줘", "유튜브 열어줘", "open notepad")
     m = re.match(r"^(?:open|launch|start)\s+(.+)$", low)
@@ -371,6 +383,8 @@ def parse_fast_intent(text: str, mode: str = "act") -> Optional[dict]:
         m = re.match(r"^(?:(?:컴퓨터|컴|피씨|pc)(?:에서|에|로)?\s+)?(.+?)\s*(?:열어줘|열어|켜줘|켜|실행해줘|실행해|실행|띄워줘|띄워)$", low)
     if m:
         target = re.sub(r"(?:좀|을|를|앱|프로그램|창)$", "", m.group(1).strip()).strip()
+        if tv_sticky and target in ("유튜브", "유투브", "youtube", "넷플릭스", "넷플", "netflix"):
+            return None
         if target in SITE_ALIASES:
             name, url = SITE_ALIASES[target]
             return {"kind": "open_url", "url": url, "use_mesh": (mode == "mesh"), "label": f"{name} 열기"}

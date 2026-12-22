@@ -163,15 +163,17 @@ def test_korean_stt_homophones_and_sticky_tv_context() -> None:
     assert ve._normalize_voice_stt("삐삐 유튜브가 지금 작동을 안 하네") == "TV 유튜브가 지금 작동을 안 하네"
     assert ve._normalize_voice_stt("지금 선택돼 있는 거 풀어줘") == "지금 선택돼 있는 거 틀어줘"
 
-    # 4. Sticky TV context hides PC Chrome / desktop_act tools so follow-ups NEVER touch PC Chrome
+    # 4. Sticky TV context hides ALL PC Chrome / YouTube / volume / desktop tools AND blocks fast_actions hijacking!
     fake_tools = [
         {"function": {"name": "smart_tv_control"}},
         {"function": {"name": "youtube_search"}},
         {"function": {"name": "open_url"}},
+        {"function": {"name": "launch_app"}},
         {"function": {"name": "desktop_act"}},
         {"function": {"name": "browser_tab_control"}},
+        {"function": {"name": "media_volume"}},
     ]
-    ve.set_active_target("tv")
+    ve.set_active_target("tv", app="youtube", detail="AI 뉴스")
     try:
         for followup in (
             "바로 오른쪽 거 GPT 라이브 1.2 출시라는 것 좀 틀어봐",
@@ -179,13 +181,34 @@ def test_korean_stt_homophones_and_sticky_tv_context() -> None:
             "아래로 이동해봐",
             "지금 선택돼 있는 거 풀어줘",
             "유튜브 들어가야지",
+            "유튜브에서 조코딩 틀어줘",
+            "유튜브에서 클래식 찾아줘",
+            "유튜브 열어줘",
+            "넷플릭스 틀어줘",
+            "조코딩 AI 뉴스 찾아줘",
+            "비발디 사계",
+            "피아노 말고 바이올린으로 바꿔줘",
+            "자막 켜줘",
+            "광고 건너뛰어줘",
+            "볼륨 좀 올려줘",
+            "오른쪽으로",
+            "내려",
         ):
+            # fast_actions MUST NOT hijack any of these to PC Chrome / PC volume / PC window tiling!
+            fi = fast_actions.parse_fast_intent(followup, active_target="tv")
+            assert fi is None, f"fast_actions hijacked TV follow-up to PC: {followup!r} -> {fi}"
             ft, tagged, is_tv = ve._filter_tools_for_request(fake_tools, followup)
             names = {t["function"]["name"] for t in ft}
-            assert is_tv and "smart_tv_control" in names and "youtube_search" not in names and "desktop_act" not in names, (followup, names)
-        # Explicit PC correction must still allow closing PC YouTube tab!
-        assert fast_actions.parse_fast_intent("컴퓨터에서 들으면 안 돼.")["kind"] == "youtube_close_all"
-        assert fast_actions.parse_fast_intent("컴퓨터 유튜브는 끄라고.")["kind"] == "youtube_close_all"
+            assert is_tv and "smart_tv_control" in names, (followup, is_tv, names)
+            for forbidden in ("youtube_search", "open_url", "launch_app", "desktop_act", "media_volume"):
+                assert forbidden not in names, f"{forbidden} leaked during TV session for {followup!r}"
+
+        # Explicit PC switch MUST immediately allow PC Chrome / closing PC YouTube tab!
+        assert fast_actions.parse_fast_intent("컴퓨터에서 들으면 안 돼.", active_target="tv")["kind"] == "youtube_close_all"
+        assert fast_actions.parse_fast_intent("컴퓨터 유튜브는 끄라고.", active_target="tv")["kind"] == "youtube_close_all"
+        assert fast_actions.parse_fast_intent("컴퓨터 유튜브에서 아이유 밤편지 틀어줘", active_target="tv")["kind"] == "youtube_play"
+        ft_pc, _, is_tv_pc = ve._filter_tools_for_request(fake_tools, "컴퓨터 크롬에서 네이버 열어줘")
+        assert (not is_tv_pc) and "smart_tv_control" not in {t["function"]["name"] for t in ft_pc}
     finally:
         ve.set_active_target("")
     print("PASS test_korean_stt_homophones_and_sticky_tv_context")

@@ -1082,9 +1082,10 @@ def _system_prompt(mode: str, desktop_ctx: str, steer_from: str = "") -> str:
             "1) SELF-VERIFY & AUTO-REPAIR: Always check tool outputs (`ok`, `after_foreground`, `playback_verify.verified_loaded`). "
             "If an action failed, loaded the wrong tab, or didn't produce the expected state, IMMEDIATELY diagnose & fix it (try another target/video or inspect via desktop_screenshot/desktop_ocr). NEVER falsely claim an action succeeded if verification says false!\n"
             "2) SEARCH WHEN UNCERTAIN: Whenever you don't know a fact, recent release, error fix, app setting, or link, call web_search immediately instead of guessing.\n"
-            "3) STRICT PC vs TV YOUTUBE SEPARATION (NEVER CONFUSE THEM!): "
+            "3) STRICT & CONTEXT-AWARE PC vs TV YOUTUBE SEPARATION (NEVER CONFUSE THEM!): "
             "- If the user mentions TV (`티비`, `TV`, `거실`, `구글티비`, `애플티비`, `텔레비전`, `리모컨`), ALWAYS use `smart_tv_control` ONLY and NEVER call `youtube_search` or `open_url` (never open PC Chrome!). "
-            "- If the user says `컴퓨터`, `컴`, `PC`, `크롬`, `브라우저` OR asks for YouTube WITHOUT mentioning TV, ALWAYS use `youtube_search(auto_play=true)` on PC Chrome ONLY — NEVER send it to the TV! "
+            "- If the Active Session Target is Smart TV (user just opened TV / TV YouTube / controlled TV) and did NOT explicitly ask for PC (`컴퓨터/PC/크롬/브라우저`), ALL follow-up video/YouTube/OTT/search/play/change/navigation/volume/subtitle/back/home commands MUST stay on Smart TV (`smart_tv_control`) — NEVER open PC Chrome! "
+            "- ONLY play YouTube on PC Chrome (`youtube_search(auto_play=true)`) when the user explicitly says `컴퓨터`, `컴`, `PC`, `크롬`, `브라우저` OR when no TV session is active. "
             "Use a natural Korean query + lang='ko' unless English is explicitly requested.\n"
             "4) DESKTOP SPEED: Batch steps in desktop_act or desktop_script; prefer element/name/text over pixel guessing. Never enter passwords or make payments.\n"
             "5) SMART TV & MULTI-IP REMOTE DEVICES: Use `smart_tv_control` for TVs (`티비/TV/거실/구글티비/애플티비`). "
@@ -1114,14 +1115,33 @@ def _system_prompt(mode: str, desktop_ctx: str, steer_from: str = "") -> str:
 
 
 _ACTIVE_TARGET: str = ""
+_ACTIVE_APP: str = ""
+_ACTIVE_DETAIL: str = ""
 _ACTIVE_TARGET_TS: float = 0.0
-_ACTIVE_TARGET_TTL_S: float = 300.0
+_ACTIVE_TARGET_TTL_S: float = 1800.0
 
 
-def set_active_target(target: str) -> None:
-    global _ACTIVE_TARGET, _ACTIVE_TARGET_TS
+def set_active_target(target: str, app: str = "", detail: str = "") -> None:
+    global _ACTIVE_TARGET, _ACTIVE_APP, _ACTIVE_DETAIL, _ACTIVE_TARGET_TS
     _ACTIVE_TARGET = target
+    if app:
+        _ACTIVE_APP = app
+    elif target != "tv":
+        _ACTIVE_APP = ""
+    if detail:
+        _ACTIVE_DETAIL = detail[:120]
     _ACTIVE_TARGET_TS = time.monotonic()
+
+
+def get_active_context() -> dict[str, Any]:
+    age = time.monotonic() - _ACTIVE_TARGET_TS if _ACTIVE_TARGET_TS else 1e9
+    active = _ACTIVE_TARGET if age <= _ACTIVE_TARGET_TTL_S else ""
+    return {
+        "target": active,
+        "app": _ACTIVE_APP if active else "",
+        "detail": _ACTIVE_DETAIL if active else "",
+        "age_s": round(age, 1) if _ACTIVE_TARGET_TS else None,
+    }
 
 
 def is_tv_context_active() -> bool:
@@ -1139,13 +1159,24 @@ _HARD_TV_RE = re.compile(
     re.I,
 )
 _HARD_PC_RE = re.compile(
-    r"(?:컴퓨터|컴에서|컴으로|피씨|\bpc\b|크롬|브라우저|노트북|데스크탑|데스크톱|메모장|엑셀|탐색기|깃허브)",
+    r"(?:컴퓨터|컴에서|컴으로|피씨|\bpc\b|크롬|브라우저|노트북|데스크탑|데스크톱|모니터|내\s*화면|윈도우|"
+    r"메모장|엑셀|워드|탐색기|터미널|파워셸|깃허브|github|코드|폴더|파일|워크스페이스|"
+    r"이메일|메일|클립보드|스크린샷|캡처|네이버|구글\s*검색|챗지피티|클로드|제미나이)",
+    re.I,
+)
+_NON_TV_QA_RE = re.compile(
+    r"(?:몇\s*시|현재\s*시간|오늘\s*날짜|며칠|날씨|환율|주가|계산해|번역해|요약해|알려\s*줘|뭐야\??$|어떻게\s*돼|설명해)",
     re.I,
 )
 _TV_FOLLOWUP_RE = re.compile(
-    r"(?:오른쪽|왼쪽|위로|아래로|밑으로|내려|올려|이전\s*화면|이전으로|이전\s*거|뒤로|앞으로\s*돌려|홈으로|"
-    r"선택(?:돼|되어|된)|지금\s*선택|바로\s*(?:오른쪽|왼쪽|위|아래)|첫\s*번째|두\s*번째|세\s*번째|네\s*번째|"
-    r"그거\s*말고|다른\s*거|유튜브\s*들어가|유튜브.*홈|틀어\s*봐|틀어\s*줘|볼륨|소리|크게|작게|음소거|일시정지|재생)",
+    r"(?:유튜브|유투브|youtube|넷플릭스|넷플|디즈니|티빙|쿠팡|웨이브|왓챠|스포티파이|트위치|"
+    r"오른쪽|왼쪽|위로|아래로|밑으로|내려|올려|이전\s*화면|이전으로|이전\s*거|이전거|뒤로|앞으로|홈으로|홈\s*화면|메뉴|"
+    r"선택(?:돼|되어|된)?|지금\s*선택|바로\s*(?:오른쪽|왼쪽|위|아래)|첫\s*번째|두\s*번째|세\s*번째|네\s*번째|다섯\s*번째|맨\s*(?:앞|위|처음)|"
+    r"그거|이거|저거|다른\s*거|딴\s*거|방금|아까|좀\s*전|다시|한\s*번\s*더|다음|이전|말고|"
+    r"틀어|재생|찾아|검색|보여\s*줘|보여줘|바꿔|켜\s*줘|켜줘|꺼\s*줘|꺼줘|꺼|켜|멈춰|정지|일시정지|계속|이어서|"
+    r"넘겨|건너뛰|스킵|광고|자막|소리|볼륨|음량|크게|작게|키워|줄여|높여|낮춰|음소거|조용히|"
+    r"확인|눌러|클릭|들어가|나가|종료|닫아|초|분|"
+    r"음악|노래|영상|동영상|뉴스|채널|클래식|재즈|피아노|바이올린|현악기|연주|다큐|영화|드라마|예능|쇼츠|라이브|영어|한국어|한글)",
     re.I,
 )
 
@@ -1165,14 +1196,21 @@ def _is_tv_route(user_text: str, history: Optional[list[dict[str, str]]] = None)
         return True, norm_text
     if is_pc and not is_tv:
         return False, norm_text
+    if is_tv and is_pc:
+        return False, norm_text
+
     tv_recent = is_tv_context_active()
     if not tv_recent and history:
-        recent_joined = " ".join(
-            f"{h.get('user', '')} {h.get('assistant', '')}" for h in history[-2:]
-        )
-        tv_recent = bool(_HARD_TV_RE.search(recent_joined))
-    if tv_recent and _TV_FOLLOWUP_RE.search(norm_text):
-        return True, norm_text
+        last_turn = history[-1]
+        last_joined = f"{last_turn.get('user', '')} {last_turn.get('assistant', '')}"
+        if "[TV]" in last_joined or _HARD_TV_RE.search(last_joined):
+            if "[PC]" not in last_joined and not _HARD_PC_RE.search(last_turn.get("user", "")):
+                tv_recent = True
+    if tv_recent:
+        if _TV_FOLLOWUP_RE.search(norm_text):
+            return True, norm_text
+        if len(norm_text.strip()) <= 36 and not _NON_TV_QA_RE.search(norm_text):
+            return True, norm_text
     return False, norm_text
 
 
@@ -1185,9 +1223,17 @@ def _filter_tools_for_request(
     is_tv = bool(_HARD_TV_RE.search(norm_text))
     is_pc = bool(_HARD_PC_RE.search(norm_text))
     if tv_route:
-        blocked = {"youtube_search", "open_url", "desktop_act", "desktop_script", "desktop_screenshot", "desktop_elements"}
+        blocked = {
+            "youtube_search", "open_url", "launch_app", "browser_mesh", "browser_tab_control",
+            "desktop_act", "desktop_script", "desktop_screenshot", "desktop_elements", "media_volume",
+        }
         filtered = [t for t in tools if (t.get("function") or {}).get("name") not in blocked]
-        tagged = f"[Active Target: Smart TV] {norm_text}" if not is_tv else norm_text
+        ctx = get_active_context()
+        ctx_note = f" (current app: {ctx['app'] or 'tv'}" + (f", last: {ctx['detail']}" if ctx.get("detail") else "") + ")"
+        tagged = (
+            f"[ACTIVE TARGET: Smart TV{ctx_note} — continue controlling Smart TV via smart_tv_control ONLY; "
+            f"NEVER open PC Chrome/YouTube] {norm_text}"
+        )
         return filtered, tagged, True
     if is_pc and not is_tv:
         return [t for t in tools if (t.get("function") or {}).get("name") != "smart_tv_control"], norm_text, False
@@ -1453,9 +1499,15 @@ def run_turbo_turn(
             tool_ms = int((time.perf_counter() - t_tool) * 1000)
             on_log("step", f"{friendly} ({tool_ms}ms)")
             if fn_name == "smart_tv_control":
-                set_active_target("tv")
+                tv_act = str(fn_args.get("action") or "").lower()
+                tv_app = str(fn_args.get("app") or ("youtube" if tv_act == "play_youtube" else _ACTIVE_APP or "tv"))
+                tv_det = str(fn_args.get("query") or fn_args.get("text") or tv_act)
+                if tv_act == "power_off":
+                    set_active_target("", app="", detail="")
+                else:
+                    set_active_target("tv", app=tv_app, detail=tv_det)
             elif fn_name in ("youtube_search", "open_url", "launch_app"):
-                set_active_target("pc")
+                set_active_target("pc", app=fn_name, detail=str(fn_args.get("query") or fn_args.get("url") or fn_args.get("app") or ""))
             if _is_playback_tool_success(fn_name, fn_args, res_text):
                 silent_playback = True
                 on_status("silent_play", f"{friendly} · 재생 시작")

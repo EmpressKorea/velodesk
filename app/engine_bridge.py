@@ -184,7 +184,8 @@ class CommandRunner:
                 return
 
             if not steer_from:
-                intent = fast_actions.parse_fast_intent(text, mode=mode)
+                cur_target = "tv" if velodesk_engine.is_tv_context_active() else ""
+                intent = fast_actions.parse_fast_intent(text, mode=mode, active_target=cur_target)
                 if intent is not None:
                     if intent["kind"] == "stop_conversation":
                         cb.on_log("info", "연속 대화를 종료했습니다.")
@@ -200,7 +201,11 @@ class CommandRunner:
                     ms = int((time.perf_counter() - t0) * 1000)
                     cb.on_log(log_kind, f"{summary} ({ms}ms)")
                     if ok:
-                        self._record_turn(text, summary)
+                        if intent["kind"] in ("youtube_play", "open_url", "launch_app"):
+                            velodesk_engine.set_active_target("pc", app=intent["kind"], detail=intent.get("label", ""))
+                            self._record_turn(text, f"[PC] {summary}")
+                        else:
+                            self._record_turn(text, summary)
                     cb.on_status("done" if ok else "error", f"{intent['label']} {'완료' if ok else '실패'}")
                     cb.on_done(ok, summary)
                     return
@@ -269,6 +274,12 @@ class CommandRunner:
             cb.on_status("running", f"스마트 TV · {arg or '스캔'}")
             ok_tv, msg_tv = tv_control.handle_tv_slash_command(arg)
             cb.on_log("ai" if ok_tv else "error", msg_tv)
+            if ok_tv:
+                if arg.lower().startswith(("off", "꺼")):
+                    velodesk_engine.set_active_target("", app="", detail="")
+                else:
+                    velodesk_engine.set_active_target("tv", app="youtube" if "유튜브" in msg_tv or "youtube" in arg.lower() else "tv", detail=arg[:80])
+                self._record_turn(text, f"[TV] {msg_tv}")
             cb.on_status("done" if ok_tv else "error", "TV 완료" if ok_tv else "TV 확인 필요")
             cb.on_done(ok_tv, msg_tv)
             return
@@ -484,7 +495,9 @@ class CommandRunner:
                     prompt_override=prompt_override,
                 )
                 if ok:
-                    self._record_turn(user_text, answer)
+                    clean_hist = answer[len("__SILENT_PLAY__:"):].strip() if answer.startswith("__SILENT_PLAY__:") else answer
+                    ctx_tag = "[TV] " if velodesk_engine.is_tv_context_active() else ""
+                    self._record_turn(user_text, f"{ctx_tag}{clean_hist}")
                     cb.on_status("done", f"VeloDesk Fast ({time.perf_counter()-t0:.1f}s)")
                     cb.on_done(True, answer)
                     return
