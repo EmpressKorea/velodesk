@@ -454,6 +454,97 @@ def test_v3_redesign_clipboard_presets_and_compare():
     print("PASS test_v3_redesign_clipboard_presets_and_compare")
 
 
+def test_chrome_cart_guard_error_pages_and_context_sync() -> None:
+    import tempfile
+    import time as _t
+    import context_memory as cm
+    import owner_chrome
+    import velodesk_engine as ve
+
+    # 1. Coupang broken cart URLs auto-normalize to real cartView.pang
+    for bad in (
+        "https://www.coupang.com/vp/cart/view",
+        "https://www.coupang.com/vp/cart",
+        "https://coupang.com/cart",
+        "https://m.coupang.com/cart/view?foo=1",
+    ):
+        assert owner_chrome._normalize_known_url(bad) == "https://cart.coupang.com/cartView.pang", bad
+    assert owner_chrome._normalize_known_url("https://www.coupang.com/vp/products/123") == "https://www.coupang.com/vp/products/123"
+
+    # 2. HTTP 301/404/403 error stub pages are detected and rejected (ok=False)
+    assert owner_chrome._detect_http_error_page("301 Moved Permanently", "301 Moved Permanently nginx")
+    assert owner_chrome._detect_http_error_page("404 Not Found", "")
+    assert not owner_chrome._detect_http_error_page("쿠팡! | 장바구니", "주문 예상 금액 198,310원")
+
+    # 3. Unverified reply guard blocks hallucinated '담았습니다' & mid-turn hollow promises
+    fake_cart_actions = [
+        {"tool": "chrome_control", "ok": True, "entity": "장바구니 가기", "summary": "PC Chrome click '장바구니 가기'"},
+        {"tool": "chrome_control", "ok": True, "entity": "PCIe 어댑터", "summary": "PC Chrome search 'PCIe 어댑터'"},
+    ]
+    g_fake = ve._check_unverified_reply("담았습니다. 원하시면 다음엔 장바구니 확인해드릴게요.", fake_cart_actions, turn=2, step_num=2, retries_used=0)
+    assert g_fake is not None and "VERIFICATION FAILED" in g_fake, g_fake
+
+    real_cart_actions = [
+        {"tool": "chrome_control", "ok": True, "cart_confirmed": True, "entity": "장바구니 담기", "summary": "PC Chrome click '장바구니 담기' [cart_confirmed]"},
+    ]
+    assert ve._check_unverified_reply("네, 담았어요. 원하시면 바로 장바구니로 이동해서 어댑터도 담아드릴게요.", real_cart_actions, turn=1, step_num=1, retries_used=0) is None
+
+    # Mid-turn hollow promise ("바로 바로잡아서 확인해드릴게요") is caught, while optional offer is allowed
+    g_mid = ve._check_unverified_reply(
+        "맞아요. 301 리다이렉트 페이지였어요. 바로 바로잡아서 장바구니를 다시 확인하고, 담긴 항목을 정확히 체크해드릴게요.",
+        [{"tool": "chrome_control", "ok": False, "summary": "PC Chrome open (FAILED: 301)"}],
+        turn=2,
+        step_num=2,
+        retries_used=0,
+    )
+    assert g_mid is not None and "RIGHT NOW" in g_mid, g_mid
+    assert ve._check_unverified_reply(
+        "네, 이미 둘 다 장바구니에 들어가 있습니다. 현재 장바구니에 넥시와 마이크론이 담겨 있어요.",
+        [{"tool": "chrome_control", "ok": True, "summary": "PC Chrome click '장바구니 가기'"}],
+        turn=2,
+        step_num=4,
+        retries_used=0,
+    ) is None
+    # Retry cap respected
+    assert ve._check_unverified_reply("담았습니다.", fake_cart_actions, turn=2, step_num=2, retries_used=2) is None
+
+    # 4. context_memory updates focus_media on chrome_control & catches '이미 담은거 아냐' as correction
+    orig_ctx_file = cm._CONTEXT_FILE
+    with tempfile.TemporaryDirectory() as td:
+        cm._CONTEXT_FILE = Path(td) / "session-context.json"
+        try:
+            mem = cm.ConversationMemory(db_path=Path(td) / "mem.db")
+            mem.clear()
+            t0 = _t.time() - 60.0
+            a1 = cm.summarize_tool_execution("open_url", {"url": "https://github.com/EmpressKorea"}, json.dumps({"ok": True}))
+            mem.apply_action(a1)
+            assert "github.com" in mem.get_state()["focus_media"]
+            a2 = cm.summarize_tool_execution(
+                "chrome_control",
+                {"action": "click", "text": "장바구니 담기"},
+                json.dumps({"ok": True, "clicked": "장바구니 담기", "url": "https://www.coupang.com/vp/products/1", "cart_confirmed": True}),
+            )
+            assert a2.get("cart_confirmed") is True and "[cart_confirmed]" in a2["summary"], a2
+            mem.apply_action(a2)
+            assert mem.get_state()["focus_media"] == "장바구니 담기", mem.get_state()
+
+            a_bad = cm.summarize_tool_execution(
+                "chrome_control",
+                {"action": "open", "url": "https://www.coupang.com/vp/cart/view"},
+                json.dumps({"ok": False, "title": "301 Moved Permanently", "error": "301 Moved Permanently"}),
+            )
+            assert "FAILED" in a_bad["summary"], a_bad
+
+            mem.record_turn("응", "어댑터를 다시 추천해드릴게요.", [a2], now_ts=t0)
+            mem.record_turn("이미 담은거 아냐", "확인해보니 장바구니에 있습니다.", [], now_ts=t0 + 10)
+            stats = mem.store.recall_verified(action="stats")
+            assert stats["corrected_excluded"] == 1, stats
+            mem.clear()
+        finally:
+            cm._CONTEXT_FILE = orig_ctx_file
+    print("PASS test_chrome_cart_guard_error_pages_and_context_sync")
+
+
 if __name__ == "__main__":
     test_fast_actions_parser()
     test_multi_router_catalog_and_config()
@@ -468,4 +559,5 @@ if __name__ == "__main__":
     test_desk_agc_github_stt_and_prompt_echo_guard()
     test_owner_chrome_shopping_routing_and_payment_guard()
     test_v3_redesign_clipboard_presets_and_compare()
+    test_chrome_cart_guard_error_pages_and_context_sync()
     print("ALL VELODESK TESTS PASSED")

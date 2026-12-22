@@ -655,6 +655,39 @@ _SNAPSHOT_JS = r"""(() => {
 })()"""
 
 
+_HTTP_ERROR_TITLE_RE = re.compile(
+    r"^(?:301\s+moved\s+permanently|302\s+found|400\s+bad\s+request|403\s+forbidden|"
+    r"404\s+not\s+found|500\s+internal\s+server\s+error|502\s+bad\s+gateway|"
+    r"503\s+service\s+unavailable|access\s+denied|error\s+404|페이지를\s*찾을\s*수\s*없)",
+    re.I,
+)
+_COUPANG_BAD_CART_RE = re.compile(
+    r"^https?://(?:www\.|m\.)?coupang\.com/(?:vp/cart(?:/view)?|cart(?:/view)?)/?(?:\?.*)?$",
+    re.I,
+)
+
+
+def _normalize_known_url(url: str) -> str:
+    """Normalize commonly guessed broken e-commerce URLs (e.g. Coupang cart -> cartView.pang)."""
+    u = (url or "").strip()
+    if not u:
+        return u
+    if _COUPANG_BAD_CART_RE.match(u):
+        return "https://cart.coupang.com/cartView.pang"
+    return u
+
+
+def _detect_http_error_page(title: str, body_text: str = "") -> str:
+    """Return error description if the loaded page is an HTTP redirect/error stub (301/403/404/5xx)."""
+    t = (title or "").strip()
+    if t and _HTTP_ERROR_TITLE_RE.search(t):
+        return t
+    b = (body_text or "").strip()
+    if b and len(b) < 260 and re.search(r"\b(?:301\s+Moved\s+Permanently|404\s+Not\s+Found|403\s+Forbidden|502\s+Bad\s+Gateway)\b", b, re.I):
+        return b[:80]
+    return ""
+
+
 def snapshot_page(
     tab_id: str = "",
     on_screenshot: Optional[Callable[[str], None]] = None,
@@ -672,6 +705,11 @@ def snapshot_page(
             data = json.loads(raw) if isinstance(raw, str) else {}
         _capture_tab_screenshot(page, on_screenshot=on_screenshot)
         out = {"ok": True, "tab_id": page["id"], **data}
+        err_stub = _detect_http_error_page(str(out.get("title") or ""), str(out.get("body_text") or ""))
+        if err_stub:
+            out["ok"] = False
+            out["http_error_page"] = True
+            out["error"] = f"오류/리다이렉트 페이지가 열렸습니다 ({err_stub}). 올바른 URL이나 페이지 내 버튼으로 이동하세요."
         ann = get_annotated_items(tab_id=page["id"])
         if ann:
             out["annotated_items"] = ann
@@ -1090,6 +1128,7 @@ def execute_chrome_action(
         full_url = url.strip()
         if not full_url.startswith(("http://", "https://")):
             full_url = "https://" + full_url
+        full_url = _normalize_known_url(full_url)
         ens = ensure_chrome_running(focus=True)
         if not ens.get("ok"):
             return ens

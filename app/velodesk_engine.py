@@ -1389,6 +1389,8 @@ def _system_prompt(mode: str, desktop_ctx: str, steer_from: str = "") -> str:
             "Never type raw passwords or payment PINs (use `ek_login` for saved logins, and if a Coupay/card PIN or biometric prompt pops up, stop and ask the user to enter it). "
             "SHOPPING FLOW: "
             "- '첫 번째 거 / 두 번째 거 / 세 번째 거 / N번 / 빨간·파란·주황·보라 동그라미 담아줘' (or '이거 담아줘' = 1번): check `[Currently circled items on Chrome]` in context -> call `chrome_control(action='click', pick_rank=N)` to open that exact circled product page (auto-switches to the product tab!) -> call `chrome_control(action='click', text='장바구니 담기')` -> verify cart confirmation! NEVER route 'N번째 거 담아줘/결제해줘' to Smart TV! "
+            "- When the user asks to BOTH add item A to cart AND search/recommend item B in the same message, ALWAYS finish clicking `장바구니 담기` on item A and verifying `cart_confirmed` BEFORE navigating away to search item B! NEVER claim '담았습니다' unless `장바구니 담기` actually succeeded in this turn. "
+            "- To open Coupang cart, ALWAYS use `https://cart.coupang.com/cartView.pang` (or click the visible `장바구니` button) — NEVER guess `/vp/cart/view`! "
             "- 'N번째 거 결제해줘' / '결제해줘' / '결제까지 해줘': open the product if on search page (`pick_rank=N`), click `바로구매` (or cart `장바구니 가기` -> `구매하기`) AND because the user explicitly commanded payment, click `결제하기` with `confirm_final_pay=true` (stopping immediately if a PIN/password/2FA screen appears). "
             "- If the user only said '결제 화면만 보여줘' (without '결제해줘'), keep `confirm_final_pay=false` so it pauses & highlights `결제하기` on the checkout screen!\n"
             "5) SMART TV & MULTI-IP REMOTE DEVICES: Use `smart_tv_control` for TVs (`티비/TV/거실/구글티비/애플티비`). "
@@ -1453,6 +1455,76 @@ def _normalize_voice_stt(text: str) -> str:
     s = _STT_PLAY_TYPO_RE.sub(r"\1틀어줘", s)
     s = _STT_PLAY_TYPO2_RE.sub("틀어줘", s)
     return s
+
+
+_HOLLOW_PROMISE_TURN0_RE = re.compile(
+    r"(?:잠시만요|잠깐만요|해드릴게요|돌아가게\s*해드릴게요|진행할게요|확인해\s*볼게요)"
+)
+_HOLLOW_MIDTURN_RE = re.compile(
+    r"(?:바로\s*(?:바로잡아서|다시\s*확인|확인해|진행해|담아|열어|수정해)|"
+    r"곧바로\s*(?:확인|진행|담아|열어|수정)|"
+    r"지금\s*바로\s*(?:확인해|진행해|담아|열어|수정해|바로잡))"
+)
+_OPTIONAL_OFFER_PREFIX_RE = re.compile(r"(?:원하시면|필요하시면|말씀해\s*주시면|원하실\s*때|다음엔|이어서\s*원하시면)")
+_CART_ADD_CLAIM_RE = re.compile(
+    r"(?:장바구니에?\s*(?:정상적으로\s*)?(?:담았|넣었|추가했)|"
+    r"(?:^|[\s.!?,])(?:네,?\s*)?(?:담았습니다|담았어요|넣었습니다|넣었어요))"
+)
+
+
+def _check_unverified_reply(
+    final_answer: str,
+    turn_actions: list[dict[str, Any]],
+    turn: int,
+    step_num: int,
+    retries_used: int,
+) -> Optional[str]:
+    """Detect hollow promises or unverified 'added to cart' claims so the agent repairs them before replying."""
+    if retries_used >= 2:
+        return None
+    ans = (final_answer or "").strip()
+    if not ans:
+        return None
+
+    if turn == 0 and step_num == 0:
+        m = _HOLLOW_PROMISE_TURN0_RE.search(ans)
+        if m:
+            prefix = ans[: m.start()]
+            if not _OPTIONAL_OFFER_PREFIX_RE.search(prefix[-40:]):
+                return "Do NOT just say '잠시만요' or promise to act — actually invoke the required tool RIGHT NOW!"
+
+    if turn >= 1:
+        m = _HOLLOW_MIDTURN_RE.search(ans)
+        if m:
+            last_sent = re.split(r"[.!?\n]", ans[: m.start()])[-1]
+            if not _OPTIONAL_OFFER_PREFIX_RE.search(last_sent):
+                return (
+                    "Do NOT stop with a promise like '바로 바로잡아서 확인해드릴게요'! "
+                    "Execute the corrective tool call RIGHT NOW and report the actual verified result."
+                )
+
+    if _CART_ADD_CLAIM_RE.search(ans):
+        actually_added = any(
+            bool(a.get("ok", True))
+            and str(a.get("tool") or "") == "chrome_control"
+            and (
+                bool(a.get("cart_confirmed"))
+                or any(
+                    k in (str(a.get("summary") or "") + " " + str(a.get("entity") or "")).lower()
+                    for k in ("장바구니 담기", "장바구니담기", "add to cart")
+                )
+            )
+            for a in turn_actions
+        )
+        if not actually_added:
+            return (
+                "VERIFICATION FAILED: You claimed '담았습니다/장바구니에 담았어요', "
+                "but you did NOT click '장바구니 담기' in this turn! "
+                "Immediately open the product page, click '장바구니 담기', verify cart confirmation, "
+                "or honestly report what is actually in the cart."
+            )
+
+    return None
 
 
 def _is_playback_tool_success(fn_name: str, fn_args: dict, res_text: str) -> bool:
@@ -1559,6 +1631,7 @@ def run_turbo_turn(
     final_answer = ""
     silent_playback = False
     turn_actions: list[dict[str, Any]] = []
+    guard_retries = 0
 
     for turn in range(max_turns):
         if cancel_event.is_set():
@@ -1653,20 +1726,20 @@ def run_turbo_turn(
         if not turn_ok:
             raise RuntimeError(last_api_err or "OpenAI API failed")
 
-        # If no tool calls -> guard against hollow "잠시만요 / 해드릴게요" promise on Turn 0!
+        # If no tool calls -> guard against hollow promises & unverified completion claims!
         if not tool_calls_acc:
             final_answer = text_buf.strip()
-            if (
-                turn == 0
-                and tools
-                and step_num == 0
-                and re.search(r"(?:잠시만요|잠깐만요|해드릴게요|돌아가게\s*해드릴게요|진행할게요|확인해\s*볼게요)", final_answer)
-            ):
+            guard_msg = (
+                _check_unverified_reply(final_answer, turn_actions, turn, step_num, guard_retries)
+                if tools
+                else None
+            )
+            if guard_msg:
+                guard_retries += 1
+                if streamed_any and on_stream:
+                    on_stream("")
                 messages.append({"role": "assistant", "content": final_answer})
-                messages.append({
-                    "role": "user",
-                    "content": "Do NOT just say '잠시만요' or promise to act — actually invoke the required tool RIGHT NOW!",
-                })
+                messages.append({"role": "user", "content": guard_msg})
                 continue
             elapsed = time.perf_counter() - t_start
             if not streamed_any and final_answer:

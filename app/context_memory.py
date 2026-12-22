@@ -66,7 +66,8 @@ _GENERAL_SCREEN_RE = re.compile(
 # Detects user corrections / complaints / rejections of the IMMEDIATELY preceding turn so mistakes are NEVER learned!
 _CORRECTION_RE = re.compile(
     r"(?:^|\s)(?:아니(?:야|요|지|라고)?|그거\s*말고|이거\s*말고|컴퓨터\s*말고|pc\s*말고|피씨\s*말고|"
-    r"잘못|틀렸|이상해|엉뚱한|왜\s*(?:컴퓨터|pc|피씨|크롬|티비|tv|이걸|그걸)|"
+    r"잘못|틀렸|이상해|엉뚱한|왜\s*(?:컴퓨터|pc|피씨|크롬|티비|tv|이걸|그걸|또)|"
+    r"이미\s*(?:담은|한|했|열|보낸)\s*(?:거|게)\s*아냐|담았(?:잖아|는데)|"
     r"꺼라고|끄라고|들으면\s*안\s*돼|틀면\s*안\s*돼|안\s*됐|안\s*돼|안\s*나와|안\s*켜|안\s*꺼|작동\s*안|"
     r"멈춰\s*버렸|멈췄어|못\s*알아듣|못\s*알아들|이해\s*못|다시\s*해|취소해|wrong|not\s+that|stop\s+that)",
     re.I,
@@ -180,8 +181,15 @@ def summarize_tool_execution(fn_name: str, fn_args: dict[str, Any], result_text:
             rec["summary"] = f"PC Chrome annotate: {joined[:140]}"
             return rec
         rec["entity"] = (clicked or typed or title or url)[:100]
+        rec["url"] = url[:160]
+        if data.get("cart_confirmed"):
+            rec["cart_confirmed"] = True
         detail = clicked or typed or url[:60] or title[:50]
-        rec["summary"] = f"PC Chrome {act}" + (f" '{detail[:60]}'" if detail else "")
+        suffix = " [cart_confirmed]" if data.get("cart_confirmed") else ""
+        if not ok:
+            err_s = str(data.get("error") or title or "error")[:50]
+            suffix += f" (FAILED: {err_s})"
+        rec["summary"] = f"PC Chrome {act}" + (f" '{detail[:60]}'" if detail else "") + suffix
         return rec
 
     if fn_name == "open_url":
@@ -683,8 +691,10 @@ class ConversationMemory:
                 self._focus_device = tgt
                 if app:
                     self._focus_app = app
-                if ent and tool in ("youtube_search", "open_url"):
-                    self._focus_media = ent
+                if tool in ("youtube_search", "open_url", "chrome_control"):
+                    media_val = ent or str(rec.get("url") or "")
+                    if media_val:
+                        self._focus_media = media_val[:120]
                 self._focus_wall_ts = time.time()
             if tool == "workspace_lookup" and ent:
                 self._focus_project = ent

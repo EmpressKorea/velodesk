@@ -658,6 +658,7 @@ class VeloDeskDesk(QtWidgets.QWidget):
         self._voice_silence_since = 0.0
         self._voice_peak_level = 0.0
         self._last_input_was_voice = False
+        self._last_input_was_typed = False
         self._silent_this_turn = False
         self._live_conv = False
         self.speaker = voice_engine.StreamingVoiceSpeaker(
@@ -1196,6 +1197,7 @@ class VeloDeskDesk(QtWidgets.QWidget):
 
         self.chat_view = QtWidgets.QTextBrowser()
         self.chat_view.setObjectName("chatView")
+        self.chat_view.setFocusPolicy(QtCore.Qt.FocusPolicy.ClickFocus)
         self.chat_view.setOpenExternalLinks(True)
         lay.addWidget(self.chat_view, 1)
 
@@ -2280,6 +2282,7 @@ class VeloDeskDesk(QtWidgets.QWidget):
         save_history(self.input_box._history)
         self.input_box.clear()
         self._execute_text(text, from_voice=False)
+        self.input_box.setFocus()
 
     def _run_quick(self, cmd: str) -> None:
         self.speaker.stop()
@@ -2301,6 +2304,7 @@ class VeloDeskDesk(QtWidgets.QWidget):
         self._done_reset_timer.stop()
         self.speaker.stop()
         self._last_input_was_voice = from_voice
+        self._last_input_was_typed = not from_voice
         self._silent_this_turn = False
         self._task_started_at = time.time()
         self._streaming_text = ""
@@ -2394,6 +2398,16 @@ class VeloDeskDesk(QtWidgets.QWidget):
         elif self._panel_open and self.pages.currentIndex() == 1:
             self._refresh_hub_panel()
         self._done_reset_timer.start(2400)
+
+        # Return keyboard focus to VeloDesk's prompt input after a typed request completes
+        # (prevents Chrome/desktop tool calls from stranding focus in the background app).
+        if (
+            self._last_input_was_typed
+            and self.isVisible()
+            and (self._panel_open or self._composer_open)
+            and summary not in ("__STOP_CONVERSATION__", "중지됨")
+        ):
+            self._restore_input_focus()
 
         if summary == "__STOP_CONVERSATION__":
             self._set_live_conv(False)
@@ -2928,6 +2942,22 @@ class VeloDeskDesk(QtWidgets.QWidget):
         self._switch_tab(tab)
         self._set_panel_open(True)
 
+    def _restore_input_focus(self, retry: bool = True) -> None:
+        """Bring VeloDesk back to foreground and focus prompt input so the user can type immediately."""
+        if not self.isVisible() or not (self._panel_open or self._composer_open):
+            return
+        self._panel_opened_at = time.monotonic()
+        win_native.force_foreground(int(self.winId()))
+        self.raise_()
+        self.activateWindow()
+        self.input_box.setFocus(QtCore.Qt.FocusReason.ActiveWindowFocusReason)
+        if retry:
+            QtCore.QTimer.singleShot(90, lambda: (
+                self._restore_input_focus(retry=False)
+                if (self.isVisible() and (self._panel_open or self._composer_open) and not self.input_box.hasFocus())
+                else None
+            ))
+
     def _set_panel_open(self, open_: bool) -> None:
         self._panel_open = open_
         t = THEMES[self.theme]
@@ -2948,6 +2978,8 @@ class VeloDeskDesk(QtWidgets.QWidget):
                 self._outside_click_timer.stop()
             self.panel.hide()
         self._sync_island_chrome()
+        if open_ and self.pages.currentIndex() == 0:
+            self.input_box.setFocus()
 
     def _switch_tab(self, index: int) -> None:
         for i, b in enumerate(self.tab_btns):
