@@ -613,6 +613,7 @@ class VeloDeskDesk(QtWidgets.QWidget):
         self._voice_heard_speech = False
         self._voice_silence_since = 0.0
         self._last_input_was_voice = False
+        self._silent_this_turn = False
         self._live_conv = False
         self.speaker = voice_engine.StreamingVoiceSpeaker(
             preferred_engine=str(self.cfg.get("voice_engine", "auto")),
@@ -1807,6 +1808,7 @@ class VeloDeskDesk(QtWidgets.QWidget):
         self._done_reset_timer.stop()
         self.speaker.stop()
         self._last_input_was_voice = from_voice
+        self._silent_this_turn = False
         self._task_started_at = time.time()
         self._streaming_text = ""
         self._stream_dirty = False
@@ -1858,7 +1860,7 @@ class VeloDeskDesk(QtWidgets.QWidget):
     def _on_stream_updated(self, text: str) -> None:
         self._streaming_text = text
         self._stream_dirty = True
-        if self._last_input_was_voice and self.cfg.get("voice_tts", True):
+        if self._last_input_was_voice and not self._silent_this_turn and self.cfg.get("voice_tts", True):
             self.speaker.feed_stream(text)
 
     def _on_ui_tick(self) -> None:
@@ -1877,6 +1879,11 @@ class VeloDeskDesk(QtWidgets.QWidget):
         elapsed = (time.time() - self._task_started_at) if self._task_started_at > 0.0 else 0.0
         self._task_started_at = 0.0
         self._sync_primary_btn()
+
+        if summary.startswith("__SILENT_PLAY__:"):
+            self._silent_this_turn = True
+            summary = summary[len("__SILENT_PLAY__:"):].strip()
+            self.speaker.stop()
 
         # Finalize any streamed assistant text into a committed chat entry with speed badge
         if self._streaming_text.strip():
@@ -1901,6 +1908,11 @@ class VeloDeskDesk(QtWidgets.QWidget):
             return
 
         if not self.isVisible():
+            self.speaker.stop()
+            self._last_input_was_voice = False
+            return
+
+        if self._silent_this_turn:
             self.speaker.stop()
             self._last_input_was_voice = False
             return
@@ -2100,6 +2112,10 @@ class VeloDeskDesk(QtWidgets.QWidget):
     # ---------------- Live State & Telemetry ----------------
 
     def _set_visual_state(self, state: str, label: str) -> None:
+        if state == "silent_play":
+            self._silent_this_turn = True
+            self.speaker.stop()
+            state = "done"
         self._state = state
         self.wave_btn.set_state(state)
         self.tray.setIcon(make_tray_icon(state != "idle", 64))

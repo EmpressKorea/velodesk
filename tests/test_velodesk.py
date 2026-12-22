@@ -75,6 +75,10 @@ def test_tv_control_parser() -> None:
     assert tv_control._resolve_app("넷플릭스")[0] == "netflix"
     assert tv_control._resolve_app("유튜브")[0] == "youtube"
     assert tv_control._resolve_app("디즈니플러스")[0] == "disney"
+    # TV requests must NEVER be hijacked by PC fast_actions
+    for tv_q in ("티비 유튜브에서 아이유 틀어줘", "거실 티비 켜줘", "TV 넷플릭스 켜줘"):
+        assert fast_actions.parse_fast_intent(tv_q) is None, f"TV hijacked: {tv_q}"
+    assert fast_actions.parse_fast_intent("컴퓨터 유튜브에서 아이유 틀어줘")["kind"] == "youtube_play"
     print("PASS test_tv_control_parser")
 
 

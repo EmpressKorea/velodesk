@@ -256,6 +256,10 @@ def parse_fast_intent(text: str, mode: str = "act") -> Optional[dict]:
     if is_stop_phrase(clean):
         return {"kind": "stop_conversation", "label": "대화 종료"}
 
+    # Never hijack Smart TV requests into PC Chrome / PC volume / PC media!
+    if re.search(r"(?:티비|텔레비전|거실|안방|구글\s*티비|애플\s*티비|스마트\s*티비|리모컨|\btv\b|google\s*tv|apple\s*tv)", clean, re.I):
+        return None
+
     if re.search(r"^(?:이전|앞|먼저|전에|중복|겹친|두\s*개).*(?:유튜브|유투브|곡|노래|음악|영상|거|탭).*(?:닫아|꺼|끄|종료|없애)", clean) or re.search(
         r"^(?:이전\s*거|이전거|이전\s*탭|앞에\s*거)\s*(?:닫아줘|닫아|꺼줘|꺼|종료해줘|끄기|끄자)[\s.!?]*$", clean
     ):
@@ -350,19 +354,19 @@ def parse_fast_intent(text: str, mode: str = "act") -> Optional[dict]:
     # 6b. Instant Direct YouTube Play for specific song/video titles ("유튜브에서 아이유 밤편지 틀어줘")
     # Semantic / curated requests ("최신/유명한/영어/추천") intentionally defer to Skydive Turbo (~1.5s)!
     m_yt = re.match(
-        r"^(?:유튜브|유투브|youtube)(?:에서|에)?\s+(.+?)\s*(?:틀어줘|틀어|재생해줘|재생해|재생|켜줘)$",
+        r"^(?:(?:컴퓨터|컴|피씨|pc|크롬|브라우저)(?:에서|에|로)?\s*)?(?:유튜브|유투브|youtube)(?:에서|에)?\s+(.+?)\s*(?:틀어줘|틀어|재생해줘|재생해|재생|켜줘)$",
         clean,
         re.I,
     )
     if m_yt:
         q = m_yt.group(1).strip()
         if q and not any(h in q.lower() for h in YT_CURATION_HINTS):
-            return {"kind": "youtube_play", "query": q, "label": f"YouTube 재생 · {q}"}
+            return {"kind": "youtube_play", "query": q, "label": f"PC YouTube 재생 · {q}"}
 
     # 7. Instant Site or App Open ("크롬 열어줘", "메모장 켜줘", "유튜브 열어줘", "open notepad")
     m = re.match(r"^(?:open|launch|start)\s+(.+)$", low)
     if not m:
-        m = re.match(r"^(.+?)\s*(?:열어줘|열어|켜줘|켜|실행해줘|실행해|실행|띄워줘|띄워)$", low)
+        m = re.match(r"^(?:(?:컴퓨터|컴|피씨|pc)(?:에서|에|로)?\s+)?(.+?)\s*(?:열어줘|열어|켜줘|켜|실행해줘|실행해|실행|띄워줘|띄워)$", low)
     if m:
         target = re.sub(r"(?:좀|을|를|앱|프로그램|창)$", "", m.group(1).strip()).strip()
         if target in SITE_ALIASES:

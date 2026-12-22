@@ -999,7 +999,10 @@ def _system_prompt(mode: str, desktop_ctx: str, steer_from: str = "") -> str:
             "1) SELF-VERIFY & AUTO-REPAIR: Always check tool outputs (`ok`, `after_foreground`, `playback_verify.verified_loaded`). "
             "If an action failed, loaded the wrong tab, or didn't produce the expected state, IMMEDIATELY diagnose & fix it (try another target/video or inspect via desktop_screenshot/desktop_ocr). NEVER falsely claim an action succeeded if verification says false!\n"
             "2) SEARCH WHEN UNCERTAIN: Whenever you don't know a fact, recent release, error fix, app setting, or link, call web_search immediately instead of guessing.\n"
-            "3) YOUTUBE: Call youtube_search ONCE with auto_play=true. If the user writes in Korean and did NOT ask for English, use a natural Korean query + lang='ko' (never literal English). Only use lang='en' when English is explicitly requested.\n"
+            "3) STRICT PC vs TV YOUTUBE SEPARATION (NEVER CONFUSE THEM!): "
+            "- If the user mentions TV (`티비`, `TV`, `거실`, `구글티비`, `애플티비`, `텔레비전`, `리모컨`), ALWAYS use `smart_tv_control` ONLY and NEVER call `youtube_search` or `open_url` (never open PC Chrome!). "
+            "- If the user says `컴퓨터`, `컴`, `PC`, `크롬`, `브라우저` OR asks for YouTube WITHOUT mentioning TV, ALWAYS use `youtube_search(auto_play=true)` on PC Chrome ONLY — NEVER send it to the TV! "
+            "Use a natural Korean query + lang='ko' unless English is explicitly requested.\n"
             "4) DESKTOP SPEED: Batch steps in desktop_act or desktop_script; prefer element/name/text over pixel guessing. Never enter passwords or make payments.\n"
             "5) SMART TV CONTROL (Google TV & Apple TV): Use `smart_tv_control` for TV power, YouTube/Netflix/Disney+/etc., TV search, YouTube playback on TV, multi-step D-pad movement (e.g. keys=['right','right','down','ok']), and one-time PIN pairing (`pair_start` -> `pair_finish`).\n"
             "6) Reply naturally and concisely in Korean (1-3 sentences, clean Markdown)."
@@ -1010,6 +1013,30 @@ def _system_prompt(mode: str, desktop_ctx: str, steer_from: str = "") -> str:
     if steer_from:
         parts.append(f"Mid-task user correction from previous goal: '{steer_from}'. Pivot immediately.")
     return "\n\n".join(parts)
+
+
+def _is_playback_tool_success(fn_name: str, fn_args: dict, res_text: str) -> bool:
+    try:
+        data = json.loads(res_text)
+    except Exception:
+        return False
+    if not isinstance(data, dict) or not data.get("ok"):
+        return False
+    if data.get("needs_pairing") or data.get("status") == "pin_required":
+        return False
+    if fn_name == "youtube_search":
+        return bool(fn_args.get("auto_play", True)) and bool(data.get("played"))
+    if fn_name == "open_url":
+        u = str(fn_args.get("url") or "").lower()
+        return "youtube.com/watch" in u or "youtu.be/" in u
+    if fn_name == "smart_tv_control":
+        act = str(fn_args.get("action") or "").lower()
+        if act in ("play_youtube", "play", "play_pause", "open_app"):
+            return True
+        if act == "navigate":
+            ks = data.get("keys_sent") or []
+            return bool(ks) and ks[-1] in ("ok", "play", "enter")
+    return False
 
 
 def run_turbo_turn(
@@ -1093,6 +1120,7 @@ def run_turbo_turn(
     model_used = DEFAULT_TURBO_MODELS[0]
     step_num = 0
     final_answer = ""
+    silent_playback = False
 
     for turn in range(max_turns):
         if cancel_event.is_set():
@@ -1193,7 +1221,8 @@ def run_turbo_turn(
             elapsed = time.perf_counter() - t_start
             if not streamed_any and final_answer:
                 on_log("ai", final_answer)
-            return True, final_answer or f"완료 ({elapsed:.1f}s)"
+            out_txt = final_answer or f"완료 ({elapsed:.1f}s)"
+            return True, (f"__SILENT_PLAY__:{out_txt}" if silent_playback else out_txt)
 
         # Execute tool calls (in parallel if multiple independent calls!)
         ordered_calls = [tool_calls_acc[k] for k in sorted(tool_calls_acc.keys())]
@@ -1228,6 +1257,9 @@ def run_turbo_turn(
             res_text, img_b64 = _execute_tool(fn_name, fn_args, on_screenshot=on_screenshot)
             tool_ms = int((time.perf_counter() - t_tool) * 1000)
             on_log("step", f"{friendly} ({tool_ms}ms)")
+            if _is_playback_tool_success(fn_name, fn_args, res_text):
+                silent_playback = True
+                on_status("silent_play", f"{friendly} · 재생 시작")
             if img_b64:
                 vision_images.append(img_b64)
 
