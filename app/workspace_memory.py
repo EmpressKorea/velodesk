@@ -37,7 +37,8 @@ _SKIP_DIRS = {
 }
 _SKIP_FILE_RE = re.compile(
     r"(?:\.env(?:\.|$)|\.pem$|\.p12$|\.pfx$|\.jks$|\.key$|\.dpapi$|"
-    r"auth\.json$|credentials|secret|token|password|id_rsa|id_ed25519)",
+    r"auth\.json$|credentials|secret|token|password|id_rsa|id_ed25519|"
+    r"api-key|key-inventory|^api\.md$|^tax\.md$)",
     re.I,
 )
 _SECRET_LINE_RE = re.compile(
@@ -95,7 +96,10 @@ def _classify_dir(p: Path) -> Optional[dict[str, Any]]:
     if any(p.glob("*.php")) and kind == "project":
         tags.append("WP-Plugin")
         kind = "plugin"
-    docs = [f for f in ("AI-HANDOFF.md", "workbench.md", "README.md") if (p / f).exists()]
+    elif (any(p.glob("*.py")) or any(p.glob("*.mjs")) or any(p.glob("*.ps1")) or any(p.glob("*.sh"))) and kind == "project":
+        tags.append("Tool")
+        kind = "tool"
+    docs = [f for f in ("AI-HANDOFF.md", "workbench.md", "README.md", "POSTAL.md") if (p / f).exists()]
     if not tags and not docs:
         return None
     summary = ""
@@ -105,12 +109,40 @@ def _classify_dir(p: Path) -> Optional[dict[str, Any]]:
             for ln in head:
                 clean = ln.strip().lstrip("#*- ").strip()
                 if len(clean) >= 6:
-                    summary = _redact(clean)[:120]
+                    summary = _redact(clean)[:140]
                     break
             if summary:
                 break
         except Exception:
             pass
+    if not summary and kind == "plugin":
+        # Extract WordPress Plugin Name + Description header quickly
+        for pf in sorted(p.glob("*.php"))[:4]:
+            try:
+                head = pf.read_text(encoding="utf-8", errors="ignore")[:1200]
+                m_name = re.search(r"Plugin Name:\s*(.+)", head)
+                m_desc = re.search(r"Description:\s*(.+)", head)
+                if m_name or m_desc:
+                    parts_s = [m.group(1).strip() for m in (m_name, m_desc) if m]
+                    summary = _redact(" — ".join(parts_s))[:160]
+                    break
+            except Exception:
+                pass
+    if not summary and kind == "tool":
+        for tf in (list(p.glob("*.py")) + list(p.glob("*.mjs")) + list(p.glob("*.ps1")))[:3]:
+            if _SKIP_FILE_RE.search(tf.name):
+                continue
+            try:
+                head = tf.read_text(encoding="utf-8", errors="ignore")[:500]
+                for ln in head.splitlines()[:8]:
+                    cl = ln.strip().strip('"\'#/!* ').strip()
+                    if len(cl) >= 10 and not cl.startswith(("import ", "from ", "const ", "param(", "use ", "package ")):
+                        summary = _redact(cl)[:140]
+                        break
+                if summary:
+                    break
+            except Exception:
+                pass
     return {
         "name": name,
         "path": str(p),
@@ -370,12 +402,18 @@ def execute_workspace_action(
         pdir = Path(primary["path"])
         doc_excerpt = ""
         doc_name = ""
-        for df in ("AI-HANDOFF.md", "workbench.md", "README.md"):
+        for df in ("AI-HANDOFF.md", "workbench.md", "README.md", "POSTAL.md"):
             fp = pdir / df
             if fp.exists():
                 doc_name = df
                 doc_excerpt = _read_safe_doc(fp, max_chars=1800)
                 break
+        if not doc_excerpt and primary.get("kind") == "plugin":
+            for pf in sorted(pdir.glob("*.php"))[:2]:
+                if not _SKIP_FILE_RE.search(pf.name):
+                    doc_name = pf.name
+                    doc_excerpt = _read_safe_doc(pf, max_chars=1200)
+                    break
         top_entries = []
         try:
             for c in sorted(pdir.iterdir(), key=lambda x: x.name.lower())[:25]:
@@ -451,28 +489,56 @@ def execute_workspace_action(
                 dd = Path(r) / "docs"
                 if dd.exists():
                     doc_dirs.append(dd)
+        # Also include top-level non-secret .md files (like DESIGN.md) and tools/*/README.md
+        candidate_files: list[Path] = []
+        seen_f: set[str] = set()
+        for dd in doc_dirs:
+            if dd.exists():
+                for f in sorted(dd.glob("*.md")):
+                    if not _SKIP_FILE_RE.search(f.name) and str(f).lower() not in seen_f:
+                        seen_f.add(str(f).lower())
+                        candidate_files.append(f)
+        for r in idx.get("roots") or []:
+            rp = Path(r)
+            if not rp.exists():
+                continue
+            for fn in ("DESIGN.md", "README.md"):
+                f = rp / fn
+                if f.exists() and str(f).lower() not in seen_f:
+                    seen_f.add(str(f).lower())
+                    candidate_files.append(f)
+            td = rp / "tools"
+            if td.exists():
+                for sub in sorted(td.iterdir()):
+                    if sub.is_dir():
+                        for fn in ("README.md", "POSTAL.md"):
+                            f = sub / fn
+                            if f.exists() and str(f).lower() not in seen_f:
+                                seen_f.add(str(f).lower())
+                                candidate_files.append(f)
+
         found_docs: list[dict[str, str]] = []
         ql = q.lower()
         q_tokens = [t for t in re.findall(r"[A-Za-z0-9가-힣]{2,}", ql)]
         scored_docs: list[tuple[int, Path]] = []
-        for dd in doc_dirs:
-            if not dd.exists():
-                continue
-            for f in sorted(dd.glob("*.md")):
-                if _SKIP_FILE_RE.search(f.name):
-                    continue
-                fn = f.name.lower()
-                sc = sum(30 for t in q_tokens if t in fn)
-                if not q_tokens:
-                    sc = 1
-                if sc > 0:
-                    scored_docs.append((sc, f))
+        for f in candidate_files:
+            fn = f"{f.parent.name}/{f.name}".lower()
+            sc = sum(35 for t in q_tokens if t in fn)
+            if sc == 0 and q_tokens:
+                try:
+                    head = f.read_text(encoding="utf-8", errors="ignore")[:900].lower()
+                    sc = sum(12 for t in q_tokens if t in head)
+                except Exception:
+                    pass
+            elif not q_tokens:
+                sc = 1
+            if sc > 0:
+                scored_docs.append((sc, f))
         scored_docs.sort(key=lambda x: x[0], reverse=True)
         for _, f in scored_docs[:4]:
-            found_docs.append({"file": str(f), "name": f.name, "excerpt": _read_safe_doc(f, max_chars=1400)})
-        if not found_docs and doc_dirs:
-            # List available doc filenames so caller can pick exact doc
-            avail = [f.name for dd in doc_dirs if dd.exists() for f in sorted(dd.glob("*.md"))][:40]
+            found_docs.append({"file": str(f), "name": f"{f.parent.name}/{f.name}", "excerpt": _read_safe_doc(f, max_chars=1400)})
+        if not found_docs and candidate_files:
+            avail = [f"{f.parent.name}/{f.name}" for f in candidate_files][:50]
             return {"ok": True, "query": q, "matched": [], "available_docs": avail}
         return {"ok": bool(found_docs), "query": q, "docs": found_docs}
 
