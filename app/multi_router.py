@@ -442,7 +442,7 @@ def run_concurrent_route(
         if cb:
             sys_msg += f"\n\n{cb}"
         msgs: list[dict[str, Any]] = [{"role": "system", "content": sys_msg}]
-        msgs.extend(context_memory.get_memory().build_history_messages(fallback_history=history, max_turns=8))
+        msgs.extend(context_memory.get_memory().build_history_messages(fallback_history=history, max_turns=20, max_chars=6000))
     except Exception:
         if desktop_ctx:
             sys_msg += f"\n\nActive desktop:\n{desktop_ctx}"

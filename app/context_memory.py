@@ -32,11 +32,11 @@ import win_native
 
 _CONTEXT_FILE = win_native.data_dir() / "session-context.json"
 _MEMORY_DB_FILE = win_native.data_dir() / "memory.db"
-_FOCUS_TTL_S = 1800.0   # 30 minutes short-term working focus
+_FOCUS_TTL_S = 21600.0  # 6 hours active session continuity (covers a full work block)
 _VERIFY_DELAY_S = 45.0  # clean seconds without correction before auto-promoting pending -> verified_ok
 _RETENTION_DAYS = 90
-_MAX_TURNS = 12
-_MAX_ENTITIES = 8
+_MAX_TURNS = 60         # 60 turns in live working memory (+ unlimited 90-day SQLite long-term DB)
+_MAX_ENTITIES = 20
 
 _TV_APP_LABELS = {
     "com.google.android.youtube.tv": "YouTube",
@@ -736,7 +736,8 @@ class ConversationMemory:
     def build_history_messages(
         self,
         fallback_history: Optional[list[dict[str, str]]] = None,
-        max_turns: int = 10,
+        max_turns: int = 40,
+        max_chars: int = 16000,
     ) -> list[dict[str, str]]:
         with self._lock:
             turns = list(self._turns[-max_turns:])
@@ -750,16 +751,28 @@ class ConversationMemory:
                     msgs.append({"role": "assistant", "content": h["assistant"]})
             return msgs
 
-        msgs = []
-        for t in turns:
-            if t.get("user"):
-                msgs.append({"role": "user", "content": t["user"]})
+        pairs: list[list[dict[str, str]]] = []
+        used = 0
+        for t in reversed(turns):
+            pair: list[dict[str, str]] = []
+            u = t.get("user") or ""
             acts = [a["summary"] for a in (t.get("actions") or []) if a.get("summary")]
             asst = t.get("assistant") or ""
             if acts:
                 asst = f"[Executed: {' ; '.join(acts)}]\n{asst}".strip()
+            cost = len(u) + len(asst)
+            if pairs and (used + cost) > max_chars:
+                break
+            if u:
+                pair.append({"role": "user", "content": u})
             if asst:
-                msgs.append({"role": "assistant", "content": asst})
+                pair.append({"role": "assistant", "content": asst})
+            if pair:
+                pairs.append(pair)
+                used += cost
+        msgs = []
+        for pair in reversed(pairs):
+            msgs.extend(pair)
         return msgs
 
     def build_learned_summary(self, max_chars: int = 480) -> str:

@@ -103,7 +103,7 @@ class TaskCallbacks:
 
 
 class CommandRunner:
-    MAX_HISTORY = 8
+    MAX_HISTORY = 50
 
     def __init__(self):
         self._lock = threading.Lock()

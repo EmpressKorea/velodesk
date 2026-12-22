@@ -1275,7 +1275,7 @@ def run_turbo_turn(
         {"role": "system", "content": _system_prompt(mode, desktop_ctx, steer_from=steer_from)}
     ]
     if not prompt_override:
-        messages.extend(mem.build_history_messages(fallback_history=history, max_turns=10))
+        messages.extend(mem.build_history_messages(fallback_history=history, max_turns=40, max_chars=16000))
     if pre_b64:
         user_txt = effective_user
         if pre_tree:
