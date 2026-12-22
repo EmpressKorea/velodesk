@@ -1052,7 +1052,7 @@ def _system_prompt(mode: str, desktop_ctx: str, steer_from: str = "") -> str:
             "- If the user says `컴퓨터`, `컴`, `PC`, `크롬`, `브라우저` OR asks for YouTube WITHOUT mentioning TV, ALWAYS use `youtube_search(auto_play=true)` on PC Chrome ONLY — NEVER send it to the TV! "
             "Use a natural Korean query + lang='ko' unless English is explicitly requested.\n"
             "4) DESKTOP SPEED: Batch steps in desktop_act or desktop_script; prefer element/name/text over pixel guessing. Never enter passwords or make payments.\n"
-            "5) SMART TV & MULTI-IP REMOTE DEVICES: Use `smart_tv_control` for TVs (`티비/TV/거실/구글티비/애플티비`) and `remote_device_control` for any other IP address, remote VeloDesk PC, Samsung/Roku TV, Android ADB, Home Assistant, or Wake-on-LAN.\n"
+            "5) SMART TV & MULTI-IP REMOTE DEVICES: Use `smart_tv_control` for TVs (`티비/TV/거실/구글티비/애플티비`). TV rows are HORIZONTAL (left->right): 2nd item = `['right','ok']`, 3rd item = `['right','right','ok']` (NEVER use `down` unless user says 아래/밑/다음 줄!). NEVER say '잠시만요/해드릴게요' without calling the tool first! Use `remote_device_control` for other IPs, remote VeloDesk PCs, Samsung/Roku TV, Android ADB, Home Assistant, or Wake-on-LAN.\n"
             "6) Reply naturally and concisely in Korean (1-3 sentences, clean Markdown)."
         )
     parts = [base, f"Current local time: {now_str}"]
@@ -1289,9 +1289,21 @@ def run_turbo_turn(
         if not turn_ok:
             raise RuntimeError(last_api_err or "OpenAI API failed")
 
-        # If no tool calls -> we're done!
+        # If no tool calls -> guard against hollow "잠시만요 / 해드릴게요" promise on Turn 0!
         if not tool_calls_acc:
             final_answer = text_buf.strip()
+            if (
+                turn == 0
+                and tools
+                and step_num == 0
+                and re.search(r"(?:잠시만요|잠깐만요|해드릴게요|돌아가게\s*해드릴게요|진행할게요|확인해\s*볼게요)", final_answer)
+            ):
+                messages.append({"role": "assistant", "content": final_answer})
+                messages.append({
+                    "role": "user",
+                    "content": "Do NOT just say '잠시만요' or promise to act — actually invoke the required tool RIGHT NOW!",
+                })
+                continue
             elapsed = time.perf_counter() - t_start
             if not streamed_any and final_answer:
                 on_log("ai", final_answer)
