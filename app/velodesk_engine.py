@@ -593,7 +593,7 @@ def _build_tools(mode: str) -> list[dict]:
                         },
                         "summary_title": {"type": "string"},
                         "summary_text": {"type": "string"},
-                        "duration_ms": {"type": "integer", "default": 30000},
+                        "duration_ms": {"type": "integer", "default": 0},
                         "direction": {"type": "string", "enum": ["down", "up", "top", "bottom"], "default": "down"},
                         "amount": {"type": "integer", "default": 650},
                         "tab_id": {"type": "string"},
@@ -1101,7 +1101,7 @@ def _execute_tool(
             annotations=args.get("annotations") if isinstance(args.get("annotations"), list) else None,
             summary_title=str(args.get("summary_title") or ""),
             summary_text=str(args.get("summary_text") or ""),
-            duration_ms=int(args.get("duration_ms") if args.get("duration_ms") is not None else 30000),
+            duration_ms=int(args.get("duration_ms") if args.get("duration_ms") is not None else 0),
             on_screenshot=on_screenshot,
         )
         return json.dumps(res, ensure_ascii=False)[:4800], None
@@ -1480,6 +1480,11 @@ _CART_ADD_CLAIM_RE = re.compile(
     r"(?:장바구니에?\s*(?:정상적으로\s*)?(?:담았|넣었|추가했)|"
     r"(?:^|[\s.!?,])(?:네,?\s*)?(?:담았습니다|담았어요|넣었습니다|넣었어요))"
 )
+_ANNOT_CLAIM_RE = re.compile(
+    r"(?:색연필\s*동그라미.{0,12}(?:표시|그려)|동그라미로\s*(?:표시|체크)|"
+    r"화면에\s*(?:동그라미|색연필|표시해\s*뒀|표시했)|"
+    r"1번\s*\(\s*(?:빨간|파란|초록|주황|노란|보라)색\s*\).{0,60}2번\s*\(\s*(?:빨간|파란|초록|주황|노란|보라)색\s*\))"
+)
 
 
 def _check_unverified_reply(
@@ -1538,6 +1543,20 @@ def _check_unverified_reply(
                 "but you did NOT click '장바구니 담기' in this turn! "
                 "Immediately open the product page, click '장바구니 담기', verify cart confirmation, "
                 "or honestly report what is actually in the cart."
+            )
+
+    if _ANNOT_CLAIM_RE.search(ans):
+        actually_annotated = any(
+            bool(a.get("ok", True))
+            and str(a.get("tool") or "") == "chrome_control"
+            and "annotate:" in str(a.get("summary") or "").lower()
+            for a in turn_actions
+        )
+        if not actually_annotated:
+            return (
+                "VERIFICATION FAILED: You described colored-pencil circles/marks on screen, "
+                "but you did NOT call `chrome_control(action='annotate', ...)` in this turn! "
+                "Immediately call `chrome_control(action='annotate', annotations=[...], duration_ms=0)` on the live page's product `[ref]`s RIGHT NOW."
             )
 
     return None

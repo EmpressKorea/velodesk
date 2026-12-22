@@ -892,9 +892,11 @@ class ConversationMemory:
             import owner_chrome
             cur_pg = owner_chrome._resolve_page() if owner_chrome.is_cdp_ready(timeout=0.3) else None
             cur_tid = str((cur_pg or {}).get("id") or "")
-            ann_items = owner_chrome.get_annotated_items(tab_id=cur_tid) if cur_tid else []
-            if cur_tid:
-                ann_items = [a for a in ann_items if not a.get("tab_id") or a.get("tab_id") == cur_tid]
+            ann_items = (
+                owner_chrome.get_annotated_items(tab_id=cur_tid)
+                if (cur_tid and owner_chrome.is_annotation_visible(cur_tid))
+                else []
+            )
             if ann_items:
                 lines.append("- Currently circled items on Chrome (for '첫 번째 거/두 번째 거/N번/색깔 담아줘·결제해줘'):")
                 for a in ann_items[:6]:

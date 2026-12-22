@@ -65,11 +65,23 @@ def get_annotated_items(tab_id: str = "") -> list[dict[str, Any]]:
                     _LAST_ANNOTATED.extend(items)
         except Exception:
             items = []
+    now_t = time.time()
+    items = [it for it in items if not (float(it.get("expires_at") or 0) > 0 and now_t > float(it.get("expires_at") or 0))]
     if tab_id:
-        same = [it for it in items if it.get("tab_id") == tab_id]
-        if same:
-            return same
+        return [it for it in items if it.get("tab_id") == tab_id]
     return items
+
+
+def is_annotation_visible(tab_id: str = "") -> bool:
+    """Fast check (~15ms) whether `#velodesk-annot-layer` is ACTUALLY rendered on the active Chrome tab."""
+    try:
+        pg = _resolve_page(tab_id)
+        if not pg or not pg.get("ws"):
+            return False
+        with _CDPSession(pg["ws"], timeout=2.0) as cdp:
+            return bool(cdp.eval_js("Boolean(document.getElementById('velodesk-annot-layer'))", timeout=1.5))
+    except Exception:
+        return False
 
 # Final irreversible charge URLs + button labels (allow reaching checkout screen, pause right before final charge!)
 _CHECKOUT_URL_RE = re.compile(
@@ -995,7 +1007,7 @@ def execute_chrome_action(
     annotations: Optional[list[dict[str, Any]]] = None,
     summary_title: str = "",
     summary_text: str = "",
-    duration_ms: int = 30000,
+    duration_ms: int = 0,
     on_screenshot: Optional[Callable[[str], None]] = None,
 ) -> dict[str, Any]:
     """Unified high-level live controller for the owner's real debug Chrome (port 9222)."""
@@ -1772,7 +1784,7 @@ def execute_chrome_action(
             "items": items_payload,
             "summary_title": summary_title or "VeloDesk 화면 추천 설명",
             "summary_text": summary_text or "",
-            "duration_ms": max(0, int(duration_ms if duration_ms is not None else 30000)),
+            "duration_ms": max(0, int(duration_ms if duration_ms is not None else 0)),
         }, ensure_ascii=False)
 
         annot_js = f"""(() => {{
@@ -1903,9 +1915,9 @@ def execute_chrome_action(
                 if (el) resolved.push({{ idx, it, el }});
             }}
             if (resolved.length > 0) {{
-                resolved[0].el.scrollIntoView({{ behavior: 'instant', block: 'center', inline: 'nearest' }});
-                const r0 = resolved[0].el.getBoundingClientRect();
-                if (r0.top < 140) window.scrollBy(0, r0.top - 170);
+                const rInit = resolved[0].el.getBoundingClientRect();
+                const targetTop = Math.max(0, (window.scrollY || 0) + rInit.top - 190);
+                window.scrollTo({{ top: targetTop, behavior: 'instant' }});
             }}
 
             const layer = document.createElement('div');
@@ -2016,7 +2028,7 @@ def execute_chrome_action(
                 // Always show clear circled number ① ② ③ ④ ⑤ so user can say '첫 번째 거 / 두 번째 거 / 2번 담아줘'!
                 const numGlyph = ['①','②','③','④','⑤','⑥','⑦','⑧'][idx] || (`${{idx+1}}번`);
                 let rawBadge = clean(it.badge || '추천');
-                if (!/^[①②③④⑤⑥⑦⑧1-9]/.test(rawBadge)) {{
+                if (!/^[①②③④⑤⑥⑦⑧]/.test(rawBadge)) {{
                     rawBadge = numGlyph + ' ' + rawBadge;
                 }}
                 const badgeTxt = rawBadge;
@@ -2128,11 +2140,19 @@ def execute_chrome_action(
             raw = cdp.eval_js(annot_js, timeout=8.0)
             res = json.loads(raw) if isinstance(raw, str) else {"ok": False}
         if res.get("ok") and isinstance(res.get("marked"), list):
+            eff_dur = max(0, int(duration_ms if duration_ms is not None else 0))
+            exp_at = (time.time() + eff_dur / 1000.0) if eff_dur > 0 else 0.0
             saved_rows = []
             for m in res["marked"]:
                 if isinstance(m, dict):
                     col = str(m.get("color") or "")
-                    saved_rows.append({**m, "color_ko": _COLOR_KO.get(col, col), "tab_id": pg["id"]})
+                    saved_rows.append({
+                        **m,
+                        "color_ko": _COLOR_KO.get(col, col),
+                        "tab_id": pg["id"],
+                        "url": str(res.get("url") or pg.get("url") or ""),
+                        "expires_at": exp_at,
+                    })
             with _LOCK:
                 _LAST_ANNOTATED.clear()
                 _LAST_ANNOTATED.extend(saved_rows)

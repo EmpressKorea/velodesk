@@ -571,6 +571,32 @@ def test_chrome_cart_guard_error_pages_and_context_sync() -> None:
         2,
         0,
     ) is None
+    # 7. Unverified colored-pencil claim without annotate tool call is blocked + tab-scoped/expiry get_annotated_items
+    assert ve._check_unverified_reply(
+        "지금 보이는 추천은 1번(빨간색) 웨스트우드이고 2번(파란색) 지오지아예요.",
+        [{"tool": "chrome_control", "ok": True, "summary": "PC Chrome search '170057'"}],
+        1,
+        2,
+        0,
+    ) is not None
+    assert ve._check_unverified_reply(
+        "색연필 동그라미로 표시해뒀어요. 1번(빨간색) 웨스트우드, 2번(파란색) 지오지아입니다.",
+        [{"tool": "chrome_control", "ok": True, "summary": "PC Chrome annotate: #1(ref=8,rose) 웨스트우드"}],
+        2,
+        2,
+        0,
+    ) is None
+    # get_annotated_items strictly filters by tab_id & expires_at (never leaks stale circles across tabs!)
+    orig_ann = list(owner_chrome._LAST_ANNOTATED)
+    try:
+        owner_chrome._LAST_ANNOTATED[:] = [
+            {"rank": 1, "tab_id": "TAB_HALF", "expires_at": 0.0, "color": "rose"},
+            {"rank": 2, "tab_id": "TAB_HALF", "expires_at": _t.time() - 5.0, "color": "blue"},
+        ]
+        assert len(owner_chrome.get_annotated_items(tab_id="TAB_HALF")) == 1
+        assert owner_chrome.get_annotated_items(tab_id="TAB_GOOGLE") == []
+    finally:
+        owner_chrome._LAST_ANNOTATED[:] = orig_ann
     assert ve._normalize_voice_stt("아프클럽에서 패딩 찾아줘") == "하프클럽에서 패딩 찾아줘"
     assert ve._normalize_voice_stt("앞으로 클럽 사이트를 열고 찾아") == "하프클럽 사이트를 열고 찾아"
     assert ve._normalize_voice_stt("카포클럽 안에서예") == "하프클럽 안에서예"
