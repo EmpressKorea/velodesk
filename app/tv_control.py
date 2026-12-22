@@ -1055,6 +1055,28 @@ def _rt() -> _TVRuntime:
 
 # ---------------- Public Synchronous API ----------------
 
+def get_live_tv_snapshot() -> list[dict[str, Any]]:
+    """Non-blocking 0 ms snapshot of currently connected Smart TVs (power + foreground app in RAM)."""
+    if _RUNTIME is None:
+        return []
+    out: list[dict[str, Any]] = []
+    store = load_tv_store()
+    devs_by_host = {str(d.get("host") or ""): d for d in (store.get("devices") or {}).values()}
+    for host, client in list(_RUNTIME._android_clients.items()):
+        meta = devs_by_host.get(host) or {}
+        try:
+            out.append({
+                "host": host,
+                "name": str(meta.get("name") or f"Google TV ({host})"),
+                "kind": "google_tv",
+                "is_on": getattr(client, "is_on", None),
+                "current_app": str(getattr(client, "current_app", "") or ""),
+            })
+        except Exception:
+            pass
+    return out
+
+
 def discover_tvs(timeout: float = 2.6) -> list[dict[str, Any]]:
     return _rt().run(_rt().async_discover(timeout=timeout), timeout=timeout + 8.0)
 

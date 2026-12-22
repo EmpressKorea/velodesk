@@ -17,6 +17,7 @@ import webbrowser
 from dataclasses import dataclass
 from typing import Callable, Optional
 
+import context_memory
 import fast_actions
 import multi_router
 import velodesk_engine
@@ -124,6 +125,7 @@ class CommandRunner:
     def clear_history(self) -> None:
         with self._lock:
             self._history.clear()
+        context_memory.get_memory().clear()
 
     def history_snapshot(self) -> list[dict[str, str]]:
         with self._lock:
@@ -202,9 +204,12 @@ class CommandRunner:
                     cb.on_log(log_kind, f"{summary} ({ms}ms)")
                     if ok:
                         if intent["kind"] in ("youtube_play", "open_url", "launch_app"):
-                            velodesk_engine.set_active_target("pc", app=intent["kind"], detail=intent.get("label", ""))
-                            self._record_turn(text, f"[PC] {summary}")
+                            act_rec = {"tool": intent["kind"], "target": "pc", "app": intent.get("label", "PC"), "entity": intent.get("query") or intent.get("url") or intent.get("display", ""), "summary": f"PC {intent['label']}"}
+                            context_memory.get_memory().apply_action(act_rec)
+                            context_memory.get_memory().record_turn(text, summary, [act_rec])
+                            self._record_turn(text, summary)
                         else:
+                            context_memory.get_memory().record_turn(text, summary)
                             self._record_turn(text, summary)
                     cb.on_status("done" if ok else "error", f"{intent['label']} {'완료' if ok else '실패'}")
                     cb.on_done(ok, summary)
@@ -275,11 +280,12 @@ class CommandRunner:
             ok_tv, msg_tv = tv_control.handle_tv_slash_command(arg)
             cb.on_log("ai" if ok_tv else "error", msg_tv)
             if ok_tv:
-                if arg.lower().startswith(("off", "꺼")):
-                    velodesk_engine.set_active_target("", app="", detail="")
-                else:
-                    velodesk_engine.set_active_target("tv", app="youtube" if "유튜브" in msg_tv or "youtube" in arg.lower() else "tv", detail=arg[:80])
-                self._record_turn(text, f"[TV] {msg_tv}")
+                is_off = arg.lower().startswith(("off", "꺼"))
+                app_nm = "YouTube" if ("유튜브" in msg_tv or "youtube" in arg.lower()) else "Smart TV"
+                act_rec = {"tool": "smart_tv_control", "target": "" if is_off else "tv", "app": app_nm, "entity": arg[:80], "summary": f"Smart TV /tv {arg[:60]}"}
+                context_memory.get_memory().apply_action(act_rec)
+                context_memory.get_memory().record_turn(text, msg_tv, [act_rec])
+                self._record_turn(text, msg_tv)
             cb.on_status("done" if ok_tv else "error", "TV 완료" if ok_tv else "TV 확인 필요")
             cb.on_done(ok_tv, msg_tv)
             return
@@ -496,8 +502,7 @@ class CommandRunner:
                 )
                 if ok:
                     clean_hist = answer[len("__SILENT_PLAY__:"):].strip() if answer.startswith("__SILENT_PLAY__:") else answer
-                    ctx_tag = "[TV] " if velodesk_engine.is_tv_context_active() else ""
-                    self._record_turn(user_text, f"{ctx_tag}{clean_hist}")
+                    self._record_turn(user_text, clean_hist)
                     cb.on_status("done", f"VeloDesk Fast ({time.perf_counter()-t0:.1f}s)")
                     cb.on_done(True, answer)
                     return

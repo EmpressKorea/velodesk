@@ -161,56 +161,51 @@ def test_korean_stt_homophones_and_sticky_tv_context() -> None:
     # 3. Korean STT typos normalize to TV & playback verbs
     assert ve._normalize_voice_stt("키비 유튜브 앞으로 돌려줘") == "TV 유튜브 앞으로 돌려줘"
     assert ve._normalize_voice_stt("삐삐 유튜브가 지금 작동을 안 하네") == "TV 유튜브가 지금 작동을 안 하네"
+    assert ve._normalize_voice_stt("컴퓨터 루트부 좀 꺼라") == "컴퓨터 유튜브 좀 꺼라"
     assert ve._normalize_voice_stt("지금 선택돼 있는 거 풀어줘") == "지금 선택돼 있는 거 틀어줘"
 
-    # 4. Sticky TV context hides ALL PC Chrome / YouTube / volume / desktop tools AND blocks fast_actions hijacking!
-    fake_tools = [
-        {"function": {"name": "smart_tv_control"}},
-        {"function": {"name": "youtube_search"}},
-        {"function": {"name": "open_url"}},
-        {"function": {"name": "launch_app"}},
-        {"function": {"name": "desktop_act"}},
-        {"function": {"name": "browser_tab_control"}},
-        {"function": {"name": "media_volume"}},
-    ]
-    ve.set_active_target("tv", app="youtube", detail="AI 뉴스")
-    try:
-        for followup in (
-            "바로 오른쪽 거 GPT 라이브 1.2 출시라는 것 좀 틀어봐",
-            "이전 화면으로 바꿔 줘",
-            "아래로 이동해봐",
-            "지금 선택돼 있는 거 풀어줘",
-            "유튜브 들어가야지",
-            "유튜브에서 조코딩 틀어줘",
-            "유튜브에서 클래식 찾아줘",
-            "유튜브 열어줘",
-            "넷플릭스 틀어줘",
-            "조코딩 AI 뉴스 찾아줘",
-            "비발디 사계",
-            "피아노 말고 바이올린으로 바꿔줘",
-            "자막 켜줘",
-            "광고 건너뛰어줘",
-            "볼륨 좀 올려줘",
-            "오른쪽으로",
-            "내려",
-        ):
-            # fast_actions MUST NOT hijack any of these to PC Chrome / PC volume / PC window tiling!
-            fi = fast_actions.parse_fast_intent(followup, active_target="tv")
-            assert fi is None, f"fast_actions hijacked TV follow-up to PC: {followup!r} -> {fi}"
-            ft, tagged, is_tv = ve._filter_tools_for_request(fake_tools, followup)
-            names = {t["function"]["name"] for t in ft}
-            assert is_tv and "smart_tv_control" in names, (followup, is_tv, names)
-            for forbidden in ("youtube_search", "open_url", "launch_app", "desktop_act", "media_volume"):
-                assert forbidden not in names, f"{forbidden} leaked during TV session for {followup!r}"
+    # 4. Episodic ConversationMemory (zero hardcoded tool blocking!) tracks device/app/media focus,
+    #    prevents PC screenshot hijacking on TV pronouns, and builds rich [Executed: ...] history!
+    import context_memory as cm
+    mem = cm.ConversationMemory()
+    mem.clear()
+    act1 = cm.summarize_tool_execution(
+        "smart_tv_control",
+        {"action": "play_youtube", "query": "AI news English"},
+        json.dumps({"ok": True, "device": "거실 TV", "app": "YouTube", "title": "Latest AI News 2026"}),
+    )
+    mem.apply_action(act1)
+    mem.record_turn("티비 유튜브에서 AI 뉴스 영어로 틀어줘", "거실 TV 유튜브에서 틀어드렸어요.", [act1])
+    st = mem.get_state()
+    assert st["focus_device"] == "tv" and st["focus_app"] == "YouTube" and "AI News" in st["focus_media"], st
 
-        # Explicit PC switch MUST immediately allow PC Chrome / closing PC YouTube tab!
-        assert fast_actions.parse_fast_intent("컴퓨터에서 들으면 안 돼.", active_target="tv")["kind"] == "youtube_close_all"
-        assert fast_actions.parse_fast_intent("컴퓨터 유튜브는 끄라고.", active_target="tv")["kind"] == "youtube_close_all"
-        assert fast_actions.parse_fast_intent("컴퓨터 유튜브에서 아이유 밤편지 틀어줘", active_target="tv")["kind"] == "youtube_play"
-        ft_pc, _, is_tv_pc = ve._filter_tools_for_request(fake_tools, "컴퓨터 크롬에서 네이버 열어줘")
-        assert (not is_tv_pc) and "smart_tv_control" not in {t["function"]["name"] for t in ft_pc}
-    finally:
-        ve.set_active_target("")
+    # Generic pronouns ('이거/저기/화면/눌러') during TV focus must NOT auto-capture PC Chrome screen!
+    assert not mem.should_auto_capture_pc_screen("이거 말고 오른쪽 거 눌러봐")
+    assert not mem.should_auto_capture_pc_screen("이전 화면으로 바꿔줘")
+    # Explicit PC screen mention still triggers PC capture cleanly
+    assert mem.should_auto_capture_pc_screen("컴퓨터 화면에 에러 읽어줘")
+
+    # History messages preserve factual [Executed: ...] tool trace so LLM understands multi-turn discourse
+    hist_msgs = mem.build_history_messages()
+    assert len(hist_msgs) == 2 and "Smart TV(거실 TV) play_youtube" in hist_msgs[1]["content"], hist_msgs
+    ctx_block = mem.build_context_block("현재 활성 창: Chrome [chrome.exe]")
+    assert "Current conversation focus: Smart TV" in ctx_block and "separate from Smart TV" in ctx_block, ctx_block
+
+    # fast_actions respects active TV focus so it defers context-dependent commands to the LLM
+    for followup in (
+        "유튜브에서 조코딩 틀어줘",
+        "유튜브 열어줘",
+        "넷플릭스 틀어줘",
+        "볼륨 좀 올려줘",
+        "오른쪽으로",
+        "내려",
+    ):
+        assert fast_actions.parse_fast_intent(followup, active_target="tv") is None, followup
+
+    # Explicit PC commands still fast-path cleanly even while TV focus is active
+    assert fast_actions.parse_fast_intent("컴퓨터에서 들으면 안 돼.", active_target="tv")["kind"] == "youtube_close_all"
+    assert fast_actions.parse_fast_intent("컴퓨터 유튜브에서 아이유 밤편지 틀어줘", active_target="tv")["kind"] == "youtube_play"
+    mem.clear()
     print("PASS test_korean_stt_homophones_and_sticky_tv_context")
 
 

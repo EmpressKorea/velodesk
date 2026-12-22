@@ -436,15 +436,22 @@ def run_concurrent_route(
             sys_msg += f"\n\nUser workspace & domain knowledge:\n{wb}"
     except Exception:
         pass
-    if desktop_ctx:
-        sys_msg += f"\n\nActive desktop:\n{desktop_ctx}"
-
-    msgs: list[dict[str, Any]] = [{"role": "system", "content": sys_msg}]
-    for h in history[-5:]:
-        if h.get("user"):
-            msgs.append({"role": "user", "content": h["user"]})
-        if h.get("assistant"):
-            msgs.append({"role": "assistant", "content": h["assistant"]})
+    try:
+        import context_memory
+        cb = context_memory.get_memory().build_context_block(desktop_ctx)
+        if cb:
+            sys_msg += f"\n\n{cb}"
+        msgs: list[dict[str, Any]] = [{"role": "system", "content": sys_msg}]
+        msgs.extend(context_memory.get_memory().build_history_messages(fallback_history=history, max_turns=8))
+    except Exception:
+        if desktop_ctx:
+            sys_msg += f"\n\nActive desktop:\n{desktop_ctx}"
+        msgs = [{"role": "system", "content": sys_msg}]
+        for h in history[-5:]:
+            if h.get("user"):
+                msgs.append({"role": "user", "content": h["user"]})
+            if h.get("assistant"):
+                msgs.append({"role": "assistant", "content": h["assistant"]})
     msgs.append({"role": "user", "content": user_text})
 
     names = " · ".join(p["name"] for p in providers)

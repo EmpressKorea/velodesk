@@ -34,6 +34,7 @@ from typing import Any, Callable, Optional
 
 import httpx
 
+import context_memory
 import fast_actions
 import realtime_voice
 import shutil
@@ -1082,10 +1083,12 @@ def _system_prompt(mode: str, desktop_ctx: str, steer_from: str = "") -> str:
             "1) SELF-VERIFY & AUTO-REPAIR: Always check tool outputs (`ok`, `after_foreground`, `playback_verify.verified_loaded`). "
             "If an action failed, loaded the wrong tab, or didn't produce the expected state, IMMEDIATELY diagnose & fix it (try another target/video or inspect via desktop_screenshot/desktop_ocr). NEVER falsely claim an action succeeded if verification says false!\n"
             "2) SEARCH WHEN UNCERTAIN: Whenever you don't know a fact, recent release, error fix, app setting, or link, call web_search immediately instead of guessing.\n"
-            "3) STRICT & CONTEXT-AWARE PC vs TV YOUTUBE SEPARATION (NEVER CONFUSE THEM!): "
-            "- If the user mentions TV (`티비`, `TV`, `거실`, `구글티비`, `애플티비`, `텔레비전`, `리모컨`), ALWAYS use `smart_tv_control` ONLY and NEVER call `youtube_search` or `open_url` (never open PC Chrome!). "
-            "- If the Active Session Target is Smart TV (user just opened TV / TV YouTube / controlled TV) and did NOT explicitly ask for PC (`컴퓨터/PC/크롬/브라우저`), ALL follow-up video/YouTube/OTT/search/play/change/navigation/volume/subtitle/back/home commands MUST stay on Smart TV (`smart_tv_control`) — NEVER open PC Chrome! "
-            "- ONLY play YouTube on PC Chrome (`youtube_search(auto_play=true)`) when the user explicitly says `컴퓨터`, `컴`, `PC`, `크롬`, `브라우저` OR when no TV session is active. "
+            "3) CONVERSATIONAL CONTEXT & DISCOURSE CONTINUITY (HIGHEST PRIORITY): "
+            "Always read `[CONVERSATION & ENVIRONMENT STATE]` and the `[Executed: ...]` action log in prior turns BEFORE choosing any tool. "
+            "Resolve omitted subjects, pronouns, and follow-up refinements (`그거`, `이거`, `저거`, `방금 거`, `아까 거`, `다른 거`, `한국어로`, `바이올린으로`, `찾아줘`, `틀어줘`, `바꿔줘`, `이전으로`, `다음 거`, `볼륨`, `자막`, `꺼줘`, `거기다 적어줘`, `그 폴더 열어줘`) against the active conversation focus (device, app, media, or workspace project). "
+            "- If the current conversation focus is **Smart TV**, keep follow-up media, YouTube, OTT, search, playback, navigation, subtitle, and volume requests on **Smart TV (`smart_tv_control`)** — NEVER randomly open PC Chrome! "
+            "- If the user naturally shifts to PC (`컴퓨터에서`, `크롬에 띄워줘`, `메모장 열어줘`, `PC 유튜브 꺼줘`) or combines both devices in one sentence (`티비 끄고 컴퓨터로 틀어줘`, `방금 TV에서 본 채널 크롬에서 검색해줘`), execute each part on the right device seamlessly! "
+            "- Only default YouTube playback to PC Chrome (`youtube_search(auto_play=true)`) when the user asks for PC or when the conversation is NOT currently focused on Smart TV. "
             "Use a natural Korean query + lang='ko' unless English is explicitly requested.\n"
             "4) DESKTOP SPEED: Batch steps in desktop_act or desktop_script; prefer element/name/text over pixel guessing. Never enter passwords or make payments.\n"
             "5) SMART TV & MULTI-IP REMOTE DEVICES: Use `smart_tv_control` for TVs (`티비/TV/거실/구글티비/애플티비`). "
@@ -1107,137 +1110,47 @@ def _system_prompt(mode: str, desktop_ctx: str, steer_from: str = "") -> str:
             )
     except Exception:
         pass
-    if desktop_ctx:
-        parts.append(f"Active desktop:\n{desktop_ctx}")
+    ctx_block = context_memory.get_memory().build_context_block(desktop_ctx)
+    if ctx_block:
+        parts.append(ctx_block)
     if steer_from:
         parts.append(f"Mid-task user correction from previous goal: '{steer_from}'. Pivot immediately.")
     return "\n\n".join(parts)
 
 
-_ACTIVE_TARGET: str = ""
-_ACTIVE_APP: str = ""
-_ACTIVE_DETAIL: str = ""
-_ACTIVE_TARGET_TS: float = 0.0
-_ACTIVE_TARGET_TTL_S: float = 1800.0
-
-
 def set_active_target(target: str, app: str = "", detail: str = "") -> None:
-    global _ACTIVE_TARGET, _ACTIVE_APP, _ACTIVE_DETAIL, _ACTIVE_TARGET_TS
-    _ACTIVE_TARGET = target
-    if app:
-        _ACTIVE_APP = app
-    elif target != "tv":
-        _ACTIVE_APP = ""
-    if detail:
-        _ACTIVE_DETAIL = detail[:120]
-    _ACTIVE_TARGET_TS = time.monotonic()
+    context_memory.get_memory().set_focus(target, app=app, media=detail)
 
 
 def get_active_context() -> dict[str, Any]:
-    age = time.monotonic() - _ACTIVE_TARGET_TS if _ACTIVE_TARGET_TS else 1e9
-    active = _ACTIVE_TARGET if age <= _ACTIVE_TARGET_TTL_S else ""
+    st = context_memory.get_memory().get_state()
     return {
-        "target": active,
-        "app": _ACTIVE_APP if active else "",
-        "detail": _ACTIVE_DETAIL if active else "",
-        "age_s": round(age, 1) if _ACTIVE_TARGET_TS else None,
+        "target": st["focus_device"],
+        "app": st["focus_app"],
+        "detail": st["focus_media"],
+        "age_s": st["focus_age_s"],
     }
 
 
 def is_tv_context_active() -> bool:
-    return _ACTIVE_TARGET == "tv" and (time.monotonic() - _ACTIVE_TARGET_TS) <= _ACTIVE_TARGET_TTL_S
+    return context_memory.get_memory().is_tv_focus()
 
 
 _TV_STT_TYPO_RE = re.compile(
     r"(?:^|\s)(?:키비|삐삐|기비|티피|띠비|다비|디비|팁이|티뷔|티브이)(?=\s*(?:에서|에|로|가|는)?\s*(?:유튜브|유투브|넷플릭스|넷플|디즈니|티빙|쿠팡|웨이브|소리|볼륨|꺼|켜|틀어|바꿔|검색|앞으로|뒤로|이전|홈))",
     re.I,
 )
+_YT_STT_TYPO_RE = re.compile(r"루트부", re.I)
 _STT_PLAY_TYPO_RE = re.compile(r"(선택(?:돼|되어|된)\s*있는\s*거\s*)풀어\s*줘", re.I)
 _STT_PLAY_TYPO2_RE = re.compile(r"틀어\s*져(?=\s*[.!?]*$)", re.I)
-_HARD_TV_RE = re.compile(
-    r"(?:티비|티브이|티뷔|텔레비전|거실|안방|구글\s*티비|애플\s*티비|스마트\s*티비|리모컨|\btv\b|google\s*tv|apple\s*tv)",
-    re.I,
-)
-_HARD_PC_RE = re.compile(
-    r"(?:컴퓨터|컴에서|컴으로|피씨|\bpc\b|크롬|브라우저|노트북|데스크탑|데스크톱|모니터|내\s*화면|윈도우|"
-    r"메모장|엑셀|워드|탐색기|터미널|파워셸|깃허브|github|코드|폴더|파일|워크스페이스|"
-    r"이메일|메일|클립보드|스크린샷|캡처|네이버|구글\s*검색|챗지피티|클로드|제미나이)",
-    re.I,
-)
-_NON_TV_QA_RE = re.compile(
-    r"(?:몇\s*시|현재\s*시간|오늘\s*날짜|며칠|날씨|환율|주가|계산해|번역해|요약해|알려\s*줘|뭐야\??$|어떻게\s*돼|설명해)",
-    re.I,
-)
-_TV_FOLLOWUP_RE = re.compile(
-    r"(?:유튜브|유투브|youtube|넷플릭스|넷플|디즈니|티빙|쿠팡|웨이브|왓챠|스포티파이|트위치|"
-    r"오른쪽|왼쪽|위로|아래로|밑으로|내려|올려|이전\s*화면|이전으로|이전\s*거|이전거|뒤로|앞으로|홈으로|홈\s*화면|메뉴|"
-    r"선택(?:돼|되어|된)?|지금\s*선택|바로\s*(?:오른쪽|왼쪽|위|아래)|첫\s*번째|두\s*번째|세\s*번째|네\s*번째|다섯\s*번째|맨\s*(?:앞|위|처음)|"
-    r"그거|이거|저거|다른\s*거|딴\s*거|방금|아까|좀\s*전|다시|한\s*번\s*더|다음|이전|말고|"
-    r"틀어|재생|찾아|검색|보여\s*줘|보여줘|바꿔|켜\s*줘|켜줘|꺼\s*줘|꺼줘|꺼|켜|멈춰|정지|일시정지|계속|이어서|"
-    r"넘겨|건너뛰|스킵|광고|자막|소리|볼륨|음량|크게|작게|키워|줄여|높여|낮춰|음소거|조용히|"
-    r"확인|눌러|클릭|들어가|나가|종료|닫아|초|분|"
-    r"음악|노래|영상|동영상|뉴스|채널|클래식|재즈|피아노|바이올린|현악기|연주|다큐|영화|드라마|예능|쇼츠|라이브|영어|한국어|한글)",
-    re.I,
-)
 
 
 def _normalize_voice_stt(text: str) -> str:
     s = _TV_STT_TYPO_RE.sub(lambda m: (" " if m.group(0).startswith(" ") else "") + "TV", text)
+    s = _YT_STT_TYPO_RE.sub("유튜브", s)
     s = _STT_PLAY_TYPO_RE.sub(r"\1틀어줘", s)
     s = _STT_PLAY_TYPO2_RE.sub("틀어줘", s)
     return s
-
-
-def _is_tv_route(user_text: str, history: Optional[list[dict[str, str]]] = None) -> tuple[bool, str]:
-    norm_text = _normalize_voice_stt(user_text)
-    is_tv = bool(_HARD_TV_RE.search(norm_text))
-    is_pc = bool(_HARD_PC_RE.search(norm_text))
-    if is_tv and not is_pc:
-        return True, norm_text
-    if is_pc and not is_tv:
-        return False, norm_text
-    if is_tv and is_pc:
-        return False, norm_text
-
-    tv_recent = is_tv_context_active()
-    if not tv_recent and history:
-        last_turn = history[-1]
-        last_joined = f"{last_turn.get('user', '')} {last_turn.get('assistant', '')}"
-        if "[TV]" in last_joined or _HARD_TV_RE.search(last_joined):
-            if "[PC]" not in last_joined and not _HARD_PC_RE.search(last_turn.get("user", "")):
-                tv_recent = True
-    if tv_recent:
-        if _TV_FOLLOWUP_RE.search(norm_text):
-            return True, norm_text
-        if len(norm_text.strip()) <= 36 and not _NON_TV_QA_RE.search(norm_text):
-            return True, norm_text
-    return False, norm_text
-
-
-def _filter_tools_for_request(
-    tools: list[dict],
-    user_text: str,
-    history: Optional[list[dict[str, str]]] = None,
-) -> tuple[list[dict], str, bool]:
-    tv_route, norm_text = _is_tv_route(user_text, history=history)
-    is_tv = bool(_HARD_TV_RE.search(norm_text))
-    is_pc = bool(_HARD_PC_RE.search(norm_text))
-    if tv_route:
-        blocked = {
-            "youtube_search", "open_url", "launch_app", "browser_mesh", "browser_tab_control",
-            "desktop_act", "desktop_script", "desktop_screenshot", "desktop_elements", "media_volume",
-        }
-        filtered = [t for t in tools if (t.get("function") or {}).get("name") not in blocked]
-        ctx = get_active_context()
-        ctx_note = f" (current app: {ctx['app'] or 'tv'}" + (f", last: {ctx['detail']}" if ctx.get("detail") else "") + ")"
-        tagged = (
-            f"[ACTIVE TARGET: Smart TV{ctx_note} — continue controlling Smart TV via smart_tv_control ONLY; "
-            f"NEVER open PC Chrome/YouTube] {norm_text}"
-        )
-        return filtered, tagged, True
-    if is_pc and not is_tv:
-        return [t for t in tools if (t.get("function") or {}).get("name") != "smart_tv_control"], norm_text, False
-    return tools, norm_text, False
 
 
 def _is_playback_tool_success(fn_name: str, fn_args: dict, res_text: str) -> bool:
@@ -1287,14 +1200,11 @@ def run_turbo_turn(
     state_name = "guiding" if mode == "guide" else "running"
     desktop_ctx = fast_actions.capture_desktop_context()
 
-    effective_user = prompt_override or user_text
-    tools_raw = [] if prompt_override else _build_tools(mode)
-    if tools_raw:
-        tools, effective_user, is_tv_turn = _filter_tools_for_request(tools_raw, effective_user, history=history)
-    else:
-        tools, is_tv_turn = [], False
+    mem = context_memory.get_memory()
+    effective_user = prompt_override or _normalize_voice_stt(user_text)
+    tools = [] if prompt_override else _build_tools(mode)
 
-    need_screen = (not prompt_override) and (not is_tv_turn) and (mode == "guide" or bool(SCREEN_HINT_RE.search(user_text)))
+    need_screen = (not prompt_override) and mem.should_auto_capture_pc_screen(effective_user, mode=mode)
     pre_b64: Optional[str] = None
     pre_tree: str = ""
     if need_screen:
@@ -1323,14 +1233,10 @@ def run_turbo_turn(
             on_screenshot(shot_path)
 
     messages: list[dict[str, Any]] = [
-        {"role": "system", "content": _system_prompt(mode, "" if is_tv_turn else desktop_ctx, steer_from=steer_from)}
+        {"role": "system", "content": _system_prompt(mode, desktop_ctx, steer_from=steer_from)}
     ]
     if not prompt_override:
-        for h in history[-6:]:
-            if h.get("user"):
-                messages.append({"role": "user", "content": h["user"]})
-            if h.get("assistant"):
-                messages.append({"role": "assistant", "content": h["assistant"]})
+        messages.extend(mem.build_history_messages(fallback_history=history, max_turns=10))
     if pre_b64:
         user_txt = effective_user
         if pre_tree:
@@ -1350,6 +1256,7 @@ def run_turbo_turn(
     step_num = 0
     final_answer = ""
     silent_playback = False
+    turn_actions: list[dict[str, Any]] = []
 
     for turn in range(max_turns):
         if cancel_event.is_set():
@@ -1389,7 +1296,7 @@ def run_turbo_turn(
                     if resp.status_code != 200:
                         err_body = resp.read().decode("utf-8", errors="replace")[:400]
                         last_api_err = f"HTTP {resp.status_code}: {err_body}"
-                        if resp.status_code in (400, 404) and m_name != model_candidates[-1]:
+                        if resp.status_code in (400, 404, 429, 500, 502, 503, 529) and m_name != model_candidates[-1]:
                             continue
                         raise RuntimeError(last_api_err)
 
@@ -1463,6 +1370,8 @@ def run_turbo_turn(
             if not streamed_any and final_answer:
                 on_log("ai", final_answer)
             out_txt = final_answer or f"완료 ({elapsed:.1f}s)"
+            if not prompt_override:
+                mem.record_turn(effective_user, out_txt, turn_actions)
             return True, (f"__SILENT_PLAY__:{out_txt}" if silent_playback else out_txt)
 
         # Execute tool calls (in parallel if multiple independent calls!)
@@ -1498,16 +1407,9 @@ def run_turbo_turn(
             res_text, img_b64 = _execute_tool(fn_name, fn_args, on_screenshot=on_screenshot)
             tool_ms = int((time.perf_counter() - t_tool) * 1000)
             on_log("step", f"{friendly} ({tool_ms}ms)")
-            if fn_name == "smart_tv_control":
-                tv_act = str(fn_args.get("action") or "").lower()
-                tv_app = str(fn_args.get("app") or ("youtube" if tv_act == "play_youtube" else _ACTIVE_APP or "tv"))
-                tv_det = str(fn_args.get("query") or fn_args.get("text") or tv_act)
-                if tv_act == "power_off":
-                    set_active_target("", app="", detail="")
-                else:
-                    set_active_target("tv", app=tv_app, detail=tv_det)
-            elif fn_name in ("youtube_search", "open_url", "launch_app"):
-                set_active_target("pc", app=fn_name, detail=str(fn_args.get("query") or fn_args.get("url") or fn_args.get("app") or ""))
+            act_rec = context_memory.summarize_tool_execution(fn_name, fn_args, res_text)
+            turn_actions.append(act_rec)
+            mem.apply_action(act_rec)
             if _is_playback_tool_success(fn_name, fn_args, res_text):
                 silent_playback = True
                 on_status("silent_play", f"{friendly} · 재생 시작")
