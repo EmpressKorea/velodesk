@@ -255,6 +255,15 @@ class CommandRunner:
             cb.on_done(False, err or out)
             return
 
+        if cmd in ("/device", "/devices", "/ip"):
+            import remote_devices
+            cb.on_status("running", f"원격 IP 기기 · {arg or '스캔'}")
+            ok_d, msg_d = remote_devices.handle_device_slash_command(arg)
+            cb.on_log("ai" if ok_d else "error", msg_d)
+            cb.on_status("done" if ok_d else "error", "기기 완료" if ok_d else "기기 확인 필요")
+            cb.on_done(ok_d, msg_d)
+            return
+
         if cmd == "/tv":
             import tv_control
             cb.on_status("running", f"스마트 TV · {arg or '스캔'}")

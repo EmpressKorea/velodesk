@@ -731,6 +731,35 @@ def _build_tools(mode: str) -> list[dict]:
         {
             "type": "function",
             "function": {
+                "name": "remote_device_control",
+                "description": (
+                    "Discover, add, and control devices on ANY IP address (other subnets, VLANs, Tailscale VPN, or same LAN): "
+                    "Google TV, Apple TV, Samsung Smart TV, Roku TV, Remote VeloDesk PCs (port 47835 with Bearer token), "
+                    "Android ADB-TCP (5555), Home Assistant smart-home hub (8123), HTTP Webhooks, and Wake-on-LAN."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["scan", "list", "probe", "add", "remove", "host_start", "host_stop", "wol", "control"],
+                        },
+                        "target": {"type": "string"},
+                        "host": {"type": "string"},
+                        "name": {"type": "string"},
+                        "kind": {"type": "string", "default": "auto"},
+                        "token": {"type": "string"},
+                        "mac": {"type": "string"},
+                        "command": {"type": "string"},
+                        "payload": {"type": "object"},
+                    },
+                    "required": ["action"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
                 "name": "media_volume",
                 "description": "Control system volume or media playback immediately.",
                 "parameters": {
@@ -784,6 +813,10 @@ def _friendly_step_label(name: str, args: dict) -> str:
         act = str(args.get("action") or "")
         extra = str(args.get("app") or args.get("query") or (" ".join(args.get("keys") or [])[:24]) or "")
         return f"스마트 TV · {act}{(' ' + extra) if extra else ''}"
+    if name == "remote_device_control":
+        act = str(args.get("action") or "")
+        tgt = str(args.get("target") or args.get("host") or args.get("name") or "")
+        return f"원격 IP 기기 · {act}{(' ' + tgt) if tgt else ''}"
     return name
 
 
@@ -975,6 +1008,21 @@ def _execute_tool(
         )
         return json.dumps(res, ensure_ascii=False)[:2400], None
 
+    if name == "remote_device_control":
+        import remote_devices
+        res = remote_devices.execute_remote_device_action(
+            action=str(args.get("action") or "list"),
+            target=str(args.get("target") or ""),
+            host=str(args.get("host") or ""),
+            name=str(args.get("name") or ""),
+            kind=str(args.get("kind") or "auto"),
+            token=str(args.get("token") or ""),
+            mac=str(args.get("mac") or ""),
+            command=str(args.get("command") or ""),
+            payload=args.get("payload") if isinstance(args.get("payload"), dict) else None,
+        )
+        return json.dumps(res, ensure_ascii=False)[:2600], None
+
     return json.dumps({"ok": False, "error": f"unknown tool: {name}"}), None
 
 
@@ -1004,7 +1052,7 @@ def _system_prompt(mode: str, desktop_ctx: str, steer_from: str = "") -> str:
             "- If the user says `컴퓨터`, `컴`, `PC`, `크롬`, `브라우저` OR asks for YouTube WITHOUT mentioning TV, ALWAYS use `youtube_search(auto_play=true)` on PC Chrome ONLY — NEVER send it to the TV! "
             "Use a natural Korean query + lang='ko' unless English is explicitly requested.\n"
             "4) DESKTOP SPEED: Batch steps in desktop_act or desktop_script; prefer element/name/text over pixel guessing. Never enter passwords or make payments.\n"
-            "5) SMART TV CONTROL (Google TV & Apple TV): Use `smart_tv_control` for TV power, YouTube/Netflix/Disney+/etc., TV search, YouTube playback on TV, multi-step D-pad movement (e.g. keys=['right','right','down','ok']), and one-time PIN pairing (`pair_start` -> `pair_finish`).\n"
+            "5) SMART TV & MULTI-IP REMOTE DEVICES: Use `smart_tv_control` for TVs (`티비/TV/거실/구글티비/애플티비`) and `remote_device_control` for any other IP address, remote VeloDesk PC, Samsung/Roku TV, Android ADB, Home Assistant, or Wake-on-LAN.\n"
             "6) Reply naturally and concisely in Korean (1-3 sentences, clean Markdown)."
         )
     parts = [base, f"Current local time: {now_str}"]

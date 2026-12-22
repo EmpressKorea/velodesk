@@ -39,6 +39,7 @@ SLASH_COMMANDS: list[tuple[str, str]] = [
     ("/translate", "클립보드 또는 화면 텍스트 즉시 번역"),
     ("/yt ", "PC 유튜브 영상 초고속 검색·재생"),
     ("/tv ", "스마트 TV 자동 탐색·유튜브·넷플릭스·검색·전후좌우 리모컨"),
+    ("/device ", "다른 IP 기기 스캔·연결·원격 PC/TV/스마트홈/WOL 제어"),
     ("/bench", "Rust + C++20 AVX2 실시간 속도 벤치마크"),
     ("/snap", "화면 캡처 + 컨트롤 마킹 + OCR"),
     ("/shot", "현재 화면 캡처 (Set-of-Mark)"),

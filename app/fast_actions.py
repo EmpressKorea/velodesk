@@ -256,8 +256,8 @@ def parse_fast_intent(text: str, mode: str = "act") -> Optional[dict]:
     if is_stop_phrase(clean):
         return {"kind": "stop_conversation", "label": "대화 종료"}
 
-    # Never hijack Smart TV requests into PC Chrome / PC volume / PC media!
-    if re.search(r"(?:티비|텔레비전|거실|안방|구글\s*티비|애플\s*티비|스마트\s*티비|리모컨|\btv\b|google\s*tv|apple\s*tv)", clean, re.I):
+    # Never hijack Smart TV / Remote PC / explicit IPv4 requests into local PC fast_actions!
+    if re.search(r"(?:티비|텔레비전|거실|안방|구글\s*티비|애플\s*티비|스마트\s*티비|리모컨|\btv\b|google\s*tv|apple\s*tv|원격|서브\s*컴|다른\s*(?:컴|피씨|기기|ip)|홈\s*어시스턴트|\b\d{1,3}(?:\.\d{1,3}){3}\b)", clean, re.I):
         return None
 
     if re.search(r"^(?:이전|앞|먼저|전에|중복|겹친|두\s*개).*(?:유튜브|유투브|곡|노래|음악|영상|거|탭).*(?:닫아|꺼|끄|종료|없애)", clean) or re.search(

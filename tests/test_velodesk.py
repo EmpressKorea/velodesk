@@ -98,10 +98,28 @@ def test_speech_filter_and_wake_word() -> None:
     print("PASS test_speech_filter_and_wake_word")
 
 
+def test_remote_devices_and_auth() -> None:
+    import remote_devices
+    # Explicit IP / remote PC queries must never be hijacked by local PC fast_actions
+    for rq in ("192.168.1.50에서 유튜브 틀어줘", "서브컴에서 크롬 열어줘", "홈어시스턴트 거실 불 켜줘"):
+        assert fast_actions.parse_fast_intent(rq) is None, rq
+    # Verify token-protected remote agent rejects unauthenticated RPC with 401
+    import httpx
+    info = remote_devices._AGENT.start(port=47849)
+    try:
+        assert info["ok"] and len(info["token"]) >= 16
+        assert httpx.post("http://127.0.0.1:47849/rpc", json={"command": "ocr", "payload": {}}, timeout=3.0).status_code == 401
+        assert httpx.get("http://127.0.0.1:47849/health", timeout=3.0).status_code == 200
+    finally:
+        remote_devices._AGENT.stop()
+    print("PASS test_remote_devices_and_auth")
+
+
 if __name__ == "__main__":
     test_fast_actions_parser()
     test_multi_router_catalog_and_config()
     test_flow_json_schema()
     test_tv_control_parser()
     test_speech_filter_and_wake_word()
+    test_remote_devices_and_auth()
     print("ALL VELODESK TESTS PASSED")

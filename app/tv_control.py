@@ -427,6 +427,77 @@ class _TVRuntime:
         paired = [d for d in devices.values() if d.get("paired")]
         return paired[0] if paired else next(iter(devices.values()))
 
+    # ---------------- Explicit IP Registration (Cross-Subnet / VPN) ----------------
+
+    async def async_add_by_ip(self, host: str, kind: str = "auto", name: str = "") -> dict[str, Any]:
+        """Register a Google TV or Apple TV by explicit IP (works across subnets/VLANs/VPNs where mDNS fails)."""
+        ip = host.strip()
+        detected = (kind or "auto").strip().lower()
+
+        def _tcp_open(h: str, p: int, to: float = 0.55) -> bool:
+            try:
+                with socket.create_connection((h, p), timeout=to):
+                    return True
+            except Exception:
+                return False
+
+        if detected in ("auto", ""):
+            if await asyncio.to_thread(_tcp_open, ip, 6466) or await asyncio.to_thread(_tcp_open, ip, 6467):
+                detected = "google_tv"
+            else:
+                try:
+                    import pyatv
+                    atvs = await pyatv.scan(self._loop, hosts=[ip], timeout=3)
+                    if atvs:
+                        detected = "apple_tv"
+                        if not name:
+                            name = atvs[0].name
+                except Exception:
+                    pass
+            if detected in ("auto", ""):
+                return {
+                    "ok": False,
+                    "host": ip,
+                    "error": f"{ip}에서 Google TV(6466/6467) 또는 Apple TV 서비스를 감지하지 못했습니다. TV 전원과 IP를 확인하거나 kind='google_tv'/'apple_tv'를 지정해 주세요.",
+                }
+
+        if detected in ("google", "android", "android_tv", "google_tv"):
+            did = f"gtv:{ip}"
+            dev = {
+                "id": did,
+                "kind": "google_tv",
+                "name": name or f"Google TV ({ip})",
+                "host": ip,
+                "port": 6466,
+                "paired": False,
+            }
+        elif detected in ("apple", "atv", "apple_tv"):
+            did = f"atv:{ip}"
+            dev = {
+                "id": did,
+                "kind": "apple_tv",
+                "name": name or f"Apple TV ({ip})",
+                "host": ip,
+                "paired": False,
+            }
+        else:
+            return {"ok": False, "error": f"지원하지 않는 TV 종류: {detected}"}
+
+        store = load_tv_store()
+        prev = (store.get("devices") or {}).get(did) or {}
+        if prev.get("paired"):
+            dev["paired"] = True
+            if prev.get("credentials"):
+                dev["credentials"] = prev["credentials"]
+        store.setdefault("devices", {})[did] = dev
+        store["default_id"] = did
+        save_tv_store(store)
+        if not dev["paired"]:
+            pair_res = await self.async_pair_start(target=did)
+            pair_res["added"] = True
+            return pair_res
+        return {"ok": True, "added": True, "device": dev, "message": f"{dev['name']} ({ip})가 등록되었습니다."}
+
     # ---------------- Pairing ----------------
 
     async def async_pair_start(self, target: str = "") -> dict[str, Any]:
@@ -652,6 +723,12 @@ class _TVRuntime:
 
         if act == "pair_finish":
             return await self.async_pair_finish(pin=query or text, target=target)
+
+        if act == "add_ip":
+            host = (target or query or text).strip()
+            if not host:
+                return {"ok": False, "error": "추가할 TV의 IP 주소를 입력해 주세요. (예: 192.168.1.50)"}
+            return await self.async_add_by_ip(host=host, kind=app or "auto", name=text if target else "")
 
         # All remaining actions require a target TV (auto-discover if store is empty)
         dev = self._pick_device(target)
