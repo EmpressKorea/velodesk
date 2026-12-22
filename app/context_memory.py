@@ -659,12 +659,18 @@ class ConversationMemory:
 
     def _push_entity_locked(self, entity: str) -> None:
         e = (entity or "").strip()
-        if not e:
+        if not e or len(e) < 2 or len(e) > 90:
+            return
+        if e.startswith(("#1(", "http://", "https://")) or re.search(
+            r"^(?:검색|확인|닫기|장바구니\s*가기|장바구니\s*담기|301\s+moved|404\s+not|403\s+forbid|failed:)",
+            e,
+            re.I,
+        ):
             return
         self._recent_entities = [x for x in self._recent_entities if x.lower() != e.lower()]
         self._recent_entities.append(e)
-        if len(self._recent_entities) > _MAX_ENTITIES:
-            self._recent_entities = self._recent_entities[-_MAX_ENTITIES:]
+        if len(self._recent_entities) > 6:
+            self._recent_entities = self._recent_entities[-6:]
 
     def apply_action(self, rec: dict[str, Any]) -> None:
         if not bool(rec.get("ok", True)):
@@ -879,9 +885,10 @@ class ConversationMemory:
         except Exception:
             pass
 
-        if st["focus_project"]:
+        fresh_ctx = (st["focus_age_s"] is not None) and (st["focus_age_s"] <= 900.0)
+        if st["focus_project"] and fresh_ctx and st["focus_app"] == "workspace":
             lines.append(f"- Last discussed workspace project: {st['focus_project']}")
-        if st["recent_entities"]:
+        if st["recent_entities"] and fresh_ctx:
             lines.append("- Recently mentioned items/topics: " + " · ".join(st["recent_entities"][-4:]))
 
         if desktop_ctx:

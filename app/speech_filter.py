@@ -37,9 +37,16 @@ WAKE_WORD_RE = re.compile(
 # hallucinates on quiet TV/room speech and normal Korean conversation.
 WAKE_TRIGGER_RE = re.compile(
     r"(?:"
-    r"(?:헤이|해이|hey|hi|ok|okay)\s*(?:벨로\s*데스크|밸로\s*데스크|벨로우|밸로우|벨로야|밸로야|벨로|밸로|벨라|밸라|멜로|펠로|펠로우|베로|발로|velodesk|vello|velo|bello|bellow|fellow|mellow|vero)|"
-    r"벨로\s*데스크|밸로\s*데스크|벨로야|밸로야|velodesk"
+    r"(?:헤이|해이|에이|hey|hi|ok|okay)\s*(?:벨로\s*데스크|밸로\s*데스크|벨로우|밸로우|벨로야|밸로야|벨로|밸로|벨라|밸라|멜로|펠로|펠로우|베로|발로|밴드|벨트|velodesk|vello|velo|bello|bellow|fellow|mellow|vero)|"
+    r"벨로\s*데스크|밸로\s*데스크|벨로야|밸로야|벨로님|벨로씨|velodesk"
     r")",
+    re.I,
+)
+
+# Clean standalone wake utterance when VAD clips soft "헤이" before "벨로" (e.g. "벨로", "벨로, 어?", "벨로, 벨로")
+# Intentionally does NOT match Korean "별로" or mid-sentence mentions!
+_STANDALONE_WAKE_RE = re.compile(
+    r"^(?:(?:벨로|밸로|벨로우|밸로우|velo|vello)[\s,!?~]*)+(?:어|응|야|있어|있니|있나요)?[\s,!?~]*$",
     re.I,
 )
 
@@ -257,20 +264,33 @@ def _ask_local_ai_addressed(text: str, last_ai_text: str = "") -> Optional[bool]
 
 
 def extract_wake_command(text: str) -> Optional[str]:
-    """Check if background audio contains the wake phrase ('헤이 벨로' / 'Hey Vello' / '벨로야').
+    """Check if background audio contains the wake phrase ('헤이 벨로' / 'Hey Vello' / '벨로야' / standalone '벨로').
     Returns:
       - None if wake phrase is NOT present.
-      - '' (empty string) if ONLY the wake phrase was spoken (wake up and listen!).
+      - '' (empty string) if ONLY the wake phrase (even repeated) was spoken (wake up and listen!).
       - '<command>' if user immediately gave a command after the wake phrase.
     """
     raw = (text or "").strip()
     if not raw:
         return None
     m = WAKE_TRIGGER_RE.search(raw)
-    if not m:
-        return None
-    after = raw[m.end():].strip(" ,.!?~")
-    return after
+    if m:
+        after = raw[m.end():].strip(" ,.!?~")
+        # Strip repeated wake words like "벨로, 벨로, 벨로데스크, 벨로데스크" so they never fire as a chat turn!
+        while after:
+            m2 = WAKE_WORD_RE.match(after)
+            if m2 and m2.end() > 0:
+                after = after[m2.end():].strip(" ,.!?~")
+                continue
+            m3 = WAKE_TRIGGER_RE.match(after)
+            if m3 and m3.end() > 0:
+                after = after[m3.end():].strip(" ,.!?~")
+                continue
+            break
+        return after
+    if _STANDALONE_WAKE_RE.match(raw):
+        return ""
+    return None
 
 
 def _looks_like_tts_echo(raw: str, last_ai_text: str) -> bool:

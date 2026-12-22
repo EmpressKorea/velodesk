@@ -586,6 +586,21 @@ def test_chrome_cart_guard_error_pages_and_context_sync() -> None:
         2,
         0,
     ) is None
+    # 8. Half-finished '원하시면 제가 바로 골라서 추려드릴게요' blocked + 아쿠클럽 STT + wake sensitivity + clean entities
+    assert ve._check_unverified_reply(
+        "원하시면 제가 바로 브랜드별로 할인 큰 순으로 3~5개만 골라서 깔끔하게 추려드릴게요.",
+        [{"tool": "chrome_control", "ok": True, "summary": "PC Chrome search '남성 패딩'"}],
+        2,
+        2,
+        0,
+    ) is not None
+    assert ve._normalize_voice_stt("아쿠클럽 말고 다른 데서 찾아봐") == "하프클럽 말고 다른 데서 찾아봐"
+    import speech_filter as sf
+    assert sf.extract_wake_command("벨로") == ""
+    assert sf.extract_wake_command("벨로, 어?") == ""
+    assert sf.extract_wake_command("헤이 밴드") == ""
+    assert sf.extract_wake_command("벨로, 벨로, 벨로데스크, 벨로데스크,") == ""
+    assert sf.extract_wake_command("이건 별로 안 좋네") is None
     # get_annotated_items strictly filters by tab_id & expires_at (never leaks stale circles across tabs!)
     orig_ann = list(owner_chrome._LAST_ANNOTATED)
     try:

@@ -24,7 +24,7 @@ import speech_filter
 import win_native
 
 _SAMPLE_RATE = 16000
-_INITIAL_PROMPT = "헤이 벨로, 헤이 밸로, 벨로데스크, Hey Velo, 깃허브, 유튜브, 티비"
+_INITIAL_PROMPT = "헤이 벨로, 헤이 밸로, 벨로데스크, Hey Velo, 하프클럽, 쿠팡, 무신사, 네이버 쇼핑, 패딩, 색연필, 동그라미, 깃허브, 유튜브, 티비"
 _MIN_WAKE_PEAK_RMS = 0.0056
 
 _WINMM = None
@@ -114,6 +114,8 @@ class WakeWordListener:
         self._last_open_attempt_at = 0.0
         self._pending_pcm: Optional[bytes] = None
         self._decode_ev = threading.Event()
+        self._prev_heard_text: str = ""
+        self._prev_heard_at: float = 0.0
         self._log_path = win_native.data_dir() / "wake-listener.log"
 
     def _log(self, msg: str) -> None:
@@ -228,7 +230,7 @@ class WakeWordListener:
             if rms < start_thr:
                 self._noise_floor = 0.96 * self._noise_floor + 0.04 * max(0.0002, rms)
             self._pre_chunks.append(chunk)
-            if len(self._pre_chunks) > 7:  # ~350ms pre-roll so "헤이" is NEVER clipped
+            if len(self._pre_chunks) > 12:  # ~600ms pre-roll so soft "헤이" is NEVER clipped
                 self._pre_chunks.pop(0)
             if rms >= start_thr:
                 self._in_speech = True
@@ -305,6 +307,13 @@ class WakeWordListener:
             if not text or self._paused or self._is_busy():
                 continue
             trailing = speech_filter.extract_wake_command(text)
+            now_h = time.monotonic()
+            # Stitch split wake bursts (e.g. '에이' followed within 2.5s by '벨로' / '밴드')
+            if trailing is None and self._prev_heard_text and (now_h - self._prev_heard_at) <= 2.6:
+                stitched = f"{self._prev_heard_text} {text}".strip()
+                trailing = speech_filter.extract_wake_command(stitched)
+            self._prev_heard_text = text if len(text) <= 20 else ""
+            self._prev_heard_at = now_h
             self._log(f"HEARD({self._burst_peak_rms:.4f}): {text!r} -> wake={trailing!r}")
             if trailing is not None:
                 self._last_trigger_at = time.monotonic()

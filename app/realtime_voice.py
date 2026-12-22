@@ -35,6 +35,7 @@ FALLBACK_REALTIME_MODEL = "gpt-4o-mini-transcribe"
 _BASE_STT_VOCAB = (
     "깃허브, GitHub, 벨로데스크, VeloDesk, 헤이 벨로, Hey Velo, "
     "유튜브, YouTube, 크롬, Chrome, 티비, TV, 구글 티비, 넷플릭스, "
+    "하프클럽, 쿠팡, 무신사, 네이버 쇼핑, 올리브영, SSG, 색연필, 동그라미, 장바구니, 패딩, "
     "메모장, 계산기, 탐색기, 네이버, 구글, 지메일, 챗지피티, 클로드, 제미나이"
 )
 _STT_PROMPT_CACHE: str = ""

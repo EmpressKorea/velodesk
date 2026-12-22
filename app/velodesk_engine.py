@@ -1091,7 +1091,7 @@ def _execute_tool(
             site=str(args.get("site") or "coupang"),
             text=str(args.get("text") or ""),
             selector=str(args.get("selector") or ""),
-            value=str(args.get("value") or ""),
+            value=str(args.get("value") or args.get("query") or ""),
             submit=bool(args.get("submit", True)),
             direction=str(args.get("direction") or "down"),
             amount=int(args.get("amount") or 650),
@@ -1373,6 +1373,11 @@ def _system_prompt(mode: str, desktop_ctx: str, steer_from: str = "") -> str:
             "OR says '여기서 찾아 보여줘', '사이트 안에서 찾아줘', '공식으로 들어가봐', '크롬에서 찾아줘', '직접 들어가서 보여줘', '장바구니 담아줘', '결제까지 해줘', "
             "you MUST call **`chrome_control`** to ACTUALLY open/focus THAT EXACT WEBSITE in the owner's real debug Chrome (port 9222), search INSIDE THAT WEBSITE (`action='search', site='<requested_site>'` or `action='open'` + `action='type'` in the site's own search bar — NEVER hijack to Coupang or Google `site:` search when the user asked for a specific site like 하프클럽!), sort/scroll real listings, click into the best product page, and visibly perform every requested step right in front of the user! "
             "NEVER lazily answer with headless `web_search` text chat or empty promises ('추려드릴게요/보여드릴게요/좁혀보는 중') when the user wants you to act in Chrome! "
+            "END-TO-END SINGLE-SHOT EXECUTION (NEVER FORCE THE USER TO SPLIT COMMANDS!): When the user asks to find, compare, or recommend products (e.g. '하프클럽 말고 다른 데서 좋은 브랜드 대폭 할인하는 거 찾아봐'), COMPLETE THE ENTIRE TASK IN ONE TURN: "
+            "(a) STRICTLY obey exclusions ('하프클럽 말고' = DO NOT search or mention Halfclub! Search other sites like musinsa/naver_shopping/ssg/coupang instead), "
+            "(b) automatically carry forward active shopping criteria from recent turns (e.g. '남성 겨울 패딩 105/XL'), "
+            "(c) actually read the real product names, prices, and discount rates, call `chrome_control(action='annotate', annotations=[...], duration_ms=0)` to draw colored-pencil circles directly on the top 2-3 matching products on screen, and give concrete product names + prices in your reply! "
+            "NEVER stop halfway with '원하시면 제가 바로 3~5개 골라서 추려드릴게요' when the user ALREADY asked you to find/pick them! "
             "ON-SCREEN VISUAL CIRCLES & WRITTEN EXPLANATIONS: Whenever you recommend/compare products on a webpage OR the user asks to circle/mark/write on screen (`동그라미 그려서`, `화면에 표시해줘`, `글 써서 설명해줘`, `어느 거 추천해`), FIRST call `chrome_control(action='snapshot')` if you don't already have the current page's exact `[ref]` IDs, then call `chrome_control(action='annotate', annotations=[{'ref': <exact_ref>, 'shape':'circle', 'color':'rose', 'badge':'★ 1순위 추천', 'note':'...'}], summary_title='...', summary_text='...')` and verify `marked_count >= 1`! This draws colored-pencil circles (`fill=none`) around the exact product cards AND writes lecture-style colored-pencil Korean explanations right on the webpage (or use `desktop_annotate` for native non-Chrome apps)! "
             "PC HARDWARE COMPATIBILITY WORKFLOW (ONLY when the user asks about PC hardware/upgrade compatibility): "
             "(1) Call `system_hardware_info()` first, (2) `web_search` the exact motherboard slot specs, (3) explain compatibility and if required parts/adapters are needed and user asked to shop, search & annotate those parts in Chrome.\n"
@@ -1444,7 +1449,7 @@ _TV_STT_TYPO_RE = re.compile(
     re.I,
 )
 _YT_STT_TYPO_RE = re.compile(r"루트부", re.I)
-_HALFCLUB_STT_TYPO_RE = re.compile(r"(?:아프\s*클럽|하포\s*클럽|카포\s*클럽|앞으로\s*클럽)", re.I)
+_HALFCLUB_STT_TYPO_RE = re.compile(r"(?:아프|아쿠|하포|하쿠|하부|카포|앞으로)\s*클럽", re.I)
 _DOIT_STT_TYPO_RE = re.compile(r"^하지라고[.!?]*$", re.I)
 _STT_PLAY_TYPO_RE = re.compile(r"(선택(?:돼|되어|된)\s*있는\s*거\s*)풀어\s*줘", re.I)
 _STT_PLAY_TYPO2_RE = re.compile(r"틀어\s*져(?=\s*[.!?]*$)", re.I)
@@ -1487,6 +1492,11 @@ _ANNOT_CLAIM_RE = re.compile(
 )
 
 
+_HALF_FINISHED_DEFER_RE = re.compile(
+    r"(?:원하시면|필요하시면).{0,25}(?:제가\s*바로|바로).{0,45}(?:골라서|추려서|할인\s*큰\s*순).{0,25}(?:추려드릴게요|골라드릴게요|보여드릴게요|찾아드릴게요)"
+)
+
+
 def _check_unverified_reply(
     final_answer: str,
     turn_actions: list[dict[str, Any]],
@@ -1522,6 +1532,21 @@ def _check_unverified_reply(
                 return (
                     "Do NOT stop with a promise like '바로 바로잡아서 확인해드릴게요'! "
                     "Execute the corrective tool call RIGHT NOW and report the actual verified result."
+                )
+        if _HALF_FINISHED_DEFER_RE.search(ans):
+            did_annotate = any(
+                bool(a.get("ok", True))
+                and str(a.get("tool") or "") == "chrome_control"
+                and "annotate:" in str(a.get("summary") or "").lower()
+                for a in turn_actions
+            )
+            if not did_annotate:
+                return (
+                    "DO NOT STOP HALFWAY asking '원하시면 제가 바로 골라서 추려드릴게요'! "
+                    "The user ALREADY asked you to find & pick the best discounted items. "
+                    "Finish it RIGHT NOW in this turn: pick the top 2-3 real products from the current search results, "
+                    "call `chrome_control(action='annotate', annotations=[...], duration_ms=0)` to circle them on screen, "
+                    "and report the concrete product names & prices!"
                 )
 
     if _CART_ADD_CLAIM_RE.search(ans):
