@@ -191,6 +191,24 @@ def test_korean_stt_homophones_and_sticky_tv_context() -> None:
     print("PASS test_korean_stt_homophones_and_sticky_tv_context")
 
 
+def test_workspace_memory_indexing_and_redaction() -> None:
+    import tempfile
+    import workspace_memory as wm
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        proj = tmp / "DemoGame"
+        proj.mkdir()
+        (proj / "workbench.md").write_text("# DemoGame\nLatest build 1.2\napi_key=sk-secret1234567890123456\n", encoding="utf-8")
+        (proj / ".env").write_text("SECRET=should_never_be_read", encoding="utf-8")
+        items = wm._scan_roots([str(tmp)])
+        assert len(items) == 1 and items[0]["name"] == "DemoGame" and items[0]["kind"] == "game", items
+        redacted = wm._read_safe_doc(proj / "workbench.md")
+        assert "[REDACTED]" in redacted and "sk-secret1234567890123456" not in redacted, redacted
+        assert wm._read_safe_doc(proj / ".env") == ""
+    print("PASS test_workspace_memory_indexing_and_redaction")
+
+
 if __name__ == "__main__":
     test_fast_actions_parser()
     test_multi_router_catalog_and_config()
@@ -200,4 +218,5 @@ if __name__ == "__main__":
     test_remote_devices_and_auth()
     test_always_on_voice_watchdog_and_ring_buffer()
     test_korean_stt_homophones_and_sticky_tv_context()
+    test_workspace_memory_indexing_and_redaction()
     print("ALL VELODESK TESTS PASSED")

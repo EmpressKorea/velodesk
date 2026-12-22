@@ -113,8 +113,8 @@ PROVIDER_CATALOG: list[dict[str, Any]] = [
         "badge": "키 불필요 · 100% 로컬",
         "api_type": "openai",
         "base_url": "http://127.0.0.1:11434/v1",
-        "default_model": "qwen3-vl:8b",
-        "models": ["qwen3-vl:8b", "llama3.2", "gemma3:4b", "qwen3:8b"],
+        "default_model": "qwen3-vl:8b-instruct",
+        "models": ["qwen3-vl:8b-instruct", "qwen3-vl:8b", "llama3.2", "gemma3:4b", "qwen3:8b"],
         "env_vars": [],
         "needs_key": False,
         "key_url": "https://ollama.com/download",
@@ -429,6 +429,13 @@ def run_concurrent_route(
         "You are VeloDesk, a blazing-fast Windows AI desktop copilot. "
         "Reply accurately and concisely in Korean (clean Markdown)."
     )
+    try:
+        import workspace_memory
+        wb = workspace_memory.get_brief_card(max_chars=2400)
+        if wb:
+            sys_msg += f"\n\nUser workspace & domain knowledge:\n{wb}"
+    except Exception:
+        pass
     if desktop_ctx:
         sys_msg += f"\n\nActive desktop:\n{desktop_ctx}"
 

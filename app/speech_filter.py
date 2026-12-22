@@ -186,14 +186,24 @@ def _ask_local_ai_addressed(text: str, last_ai_text: str = "") -> Optional[bool]
     if not model:
         return None
     ctx = (last_ai_text or "").strip()[-200:]
+    ws_hint = ""
+    try:
+        import workspace_memory
+        wb = workspace_memory.get_brief_card(max_chars=480)
+        if wb:
+            ws_hint = f"\nUser's workspace/business context: {wb}\n"
+    except Exception:
+        pass
     sys_prompt = (
         "You are a speech-addressing classifier for a desktop & smart-TV voice AI assistant named VeloDesk.\n"
         "Decide if the transcribed microphone utterance is DIRECTED AT THE AI ASSISTANT (YES), "
         "or is EXTERNAL/BACKGROUND SPEECH such as talking to another person in the room, family/colleagues, "
         "a phone call, or TV/YouTube dialogue (NO).\n"
+        f"{ws_hint}"
         "IMPORTANT:\n"
         "- Corrections, cancellations, complaints, or follow-ups about the computer, TV, YouTube, browser, or what the AI just did "
         "(e.g., '컴퓨터에서 들으면 안 돼', '컴퓨터 꺼놓고', '그거 말고', '지금 선택돼 있는 거 풀어줘', '작동을 안 하네', '아니 그거 말고') are ALWAYS YES!\n"
+        "- Any mention of the user's apps, games, stores, engines, builds, or coding/work tasks is ALWAYS YES!\n"
         "- Only output NO when the speaker is clearly talking to another human (personal chat, dinner/errands, phone call) or TV/video dialogue.\n"
         "Output ONLY a single word: YES or NO."
     )
@@ -323,6 +333,16 @@ def evaluate_addressed_speech(
 
     if DIRECT_QUESTION_RE.search(raw):
         return FilterDecision(True, raw, "AI 질문 인식", "layer2_direct", 0)
+
+    try:
+        import workspace_memory
+        raw_low = raw.lower()
+        raw_compact = re.sub(r"\s+", "", raw_low)
+        for term in workspace_memory.get_domain_terms():
+            if len(term) >= 2 and (term in raw_low or term in raw_compact):
+                return FilterDecision(True, raw, f"업무/프로젝트 키워드 인식 ({term})", "layer2_direct", 0)
+    except Exception:
+        pass
 
     # ---------------- Layer 3: ~180 ms FREE Local Ollama Semantic Gate ----------------
     # Only runs on ambiguous utterances (e.g. "오늘 저녁 뭐 먹지", "그 사람 참 이상하네", "응 좋아", "더 자세히")

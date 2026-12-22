@@ -714,6 +714,11 @@ class VeloDeskDesk(QtWidgets.QWidget):
         # Pre-warm TLS/HTTP2 to OpenAI Skydive Fast + local Whisper in background
         velodesk_engine.warmup_connection_async()
         realtime_voice.warmup_local_whisper_async(str(self.cfg.get("whisper_model", "tiny")))
+        try:
+            import workspace_memory
+            workspace_memory.warmup_async()
+        except Exception:
+            pass
 
         self._last_voice_activity_at = time.monotonic()
         self.wake_listener = wake_listener.WakeWordListener(

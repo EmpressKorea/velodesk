@@ -760,6 +760,28 @@ def _build_tools(mode: str) -> list[dict]:
         {
             "type": "function",
             "function": {
+                "name": "workspace_lookup",
+                "description": (
+                    "Inspect the user's configured local workspace projects, apps, games, plugins, docs, "
+                    "operating rules, and recent work history, or open a project folder in Explorer."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["summary", "list", "project", "rules", "recent_memory", "docs", "search", "open_folder", "refresh"],
+                        },
+                        "project": {"type": "string"},
+                        "query": {"type": "string"},
+                    },
+                    "required": ["action"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
                 "name": "media_volume",
                 "description": "Control system volume or media playback immediately.",
                 "parameters": {
@@ -813,6 +835,10 @@ def _friendly_step_label(name: str, args: dict) -> str:
         act = str(args.get("action") or "")
         extra = str(args.get("app") or args.get("query") or (" ".join(args.get("keys") or [])[:24]) or "")
         return f"스마트 TV · {act}{(' ' + extra) if extra else ''}"
+    if name == "workspace_lookup":
+        act = str(args.get("action") or "summary")
+        tgt = str(args.get("project") or args.get("query") or "")
+        return f"워크스페이스 지식 · {act}{(' ' + tgt[:24]) if tgt else ''}"
     if name == "remote_device_control":
         act = str(args.get("action") or "")
         tgt = str(args.get("target") or args.get("host") or args.get("name") or "")
@@ -1008,6 +1034,15 @@ def _execute_tool(
         )
         return json.dumps(res, ensure_ascii=False)[:2400], None
 
+    if name == "workspace_lookup":
+        import workspace_memory
+        res = workspace_memory.execute_workspace_action(
+            action=str(args.get("action") or "summary"),
+            query=str(args.get("query") or ""),
+            project=str(args.get("project") or ""),
+        )
+        return json.dumps(res, ensure_ascii=False)[:3200], None
+
     if name == "remote_device_control":
         import remote_devices
         res = remote_devices.execute_remote_device_action(
@@ -1062,6 +1097,15 @@ def _system_prompt(mode: str, desktop_ctx: str, steer_from: str = "") -> str:
             "6) Reply naturally and concisely in Korean (1-3 sentences, clean Markdown)."
         )
     parts = [base, f"Current local time: {now_str}"]
+    try:
+        import workspace_memory
+        wb = workspace_memory.get_brief_card(max_chars=2400)
+        if wb:
+            parts.append(
+                "USER WORKSPACE & DOMAIN KNOWLEDGE (call `workspace_lookup` for exact project status, docs, or rules):\n" + wb
+            )
+    except Exception:
+        pass
     if desktop_ctx:
         parts.append(f"Active desktop:\n{desktop_ctx}")
     if steer_from:
