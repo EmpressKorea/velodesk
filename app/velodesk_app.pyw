@@ -613,8 +613,11 @@ class VeloDeskDesk(QtWidgets.QWidget):
         self._voice_heard_speech = False
         self._voice_silence_since = 0.0
         self._last_input_was_voice = False
-        self._live_conv = bool(self.cfg.get("live_conversation", False))
-        self.speaker = voice_engine.StreamingVoiceSpeaker(preferred_engine=str(self.cfg.get("voice_engine", "auto")))
+        self._live_conv = False
+        self.speaker = voice_engine.StreamingVoiceSpeaker(
+            preferred_engine=str(self.cfg.get("voice_engine", "auto")),
+            speed=float(self.cfg.get("voice_speed", 1.08)),
+        )
         self._last_wake_mtime = WAKE_FILE.stat().st_mtime if WAKE_FILE.exists() else 0.0
         init_live = engine_bridge.get_status_snapshot().get("live") or {}
         self._last_live_time = str(init_live.get("time", "")) if init_live.get("state") != "running" else ""
@@ -1309,7 +1312,7 @@ class VeloDeskDesk(QtWidgets.QWidget):
         self.screen_btn.clicked.connect(self._show_mode_engine_menu)
         self.primary_btn.clicked.connect(self._on_primary_click)
         self.expand_btn.clicked.connect(self._toggle_panel)
-        self.close_btn.clicked.connect(self.hide)
+        self.close_btn.clicked.connect(self._dismiss_window)
         self.sub_stop.clicked.connect(self._stop_current)
         self.copy_btn.clicked.connect(self._copy_last_reply)
         self.pin_btn.toggled.connect(self._on_pin_toggled)
@@ -1823,6 +1826,7 @@ class VeloDeskDesk(QtWidgets.QWidget):
         self._sync_primary_btn()
 
     def _stop_current(self) -> None:
+        self._set_live_conv(False)
         self.speaker.stop()
         self._last_input_was_voice = False
         if self._recording:
@@ -1896,6 +1900,11 @@ class VeloDeskDesk(QtWidgets.QWidget):
             self._last_input_was_voice = False
             return
 
+        if not self.isVisible():
+            self.speaker.stop()
+            self._last_input_was_voice = False
+            return
+
         if self._last_input_was_voice and summary and summary != "중지됨":
             if self.cfg.get("voice_tts", True):
                 on_done = (lambda: self.signals.relistenRequested.emit()) if self._live_conv else None
@@ -1904,8 +1913,29 @@ class VeloDeskDesk(QtWidgets.QWidget):
                 QtCore.QTimer.singleShot(350, self._on_relisten_requested)
 
     def _on_relisten_requested(self) -> None:
-        if self._live_conv and not self._recording and not self.runner.is_running:
+        if self._live_conv and self.isVisible() and self._panel_open and not self._recording and not self.runner.is_running:
             QtCore.QTimer.singleShot(220, self._start_voice)
+
+    def _dismiss_window(self) -> None:
+        """Clicking X or hiding the floating widget immediately ends live conversation, mic, and TTS."""
+        if self._live_conv:
+            self._set_live_conv(False)
+        self._last_input_was_voice = False
+        self.speaker.stop()
+        if self._recording:
+            self._stop_voice(run_transcribe=False)
+        if self._panel_open:
+            self._set_panel_open(False)
+        self.hide()
+
+    def hideEvent(self, event: QtGui.QHideEvent) -> None:
+        if self._live_conv:
+            self._set_live_conv(False)
+        self._last_input_was_voice = False
+        self.speaker.stop()
+        if self._recording:
+            self._stop_voice(run_transcribe=False)
+        super().hideEvent(event)
 
     def _reset_after_done(self) -> None:
         if not self.runner.is_running and not self._recording and not self._external_active:
@@ -2047,6 +2077,9 @@ class VeloDeskDesk(QtWidgets.QWidget):
             self._set_visual_state("error", "음성 변환 실패")
             self._done_reset_timer.start(2000)
             return
+        if not self.isVisible():
+            self._set_visual_state("idle", "")
+            return
         if not text:
             self._set_visual_state("idle", "")
             return
@@ -2162,6 +2195,11 @@ class VeloDeskDesk(QtWidgets.QWidget):
         else:
             self._outside_click_timer.stop()
             self.panel.hide()
+            if self._live_conv:
+                self._set_live_conv(False)
+            self.speaker.stop()
+            if self._recording:
+                self._stop_voice(run_transcribe=False)
         self._resize_window()
 
     def _switch_tab(self, index: int) -> None:

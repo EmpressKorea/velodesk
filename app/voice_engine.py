@@ -59,22 +59,21 @@ BUTLER_INSTRUCT = os.environ.get(
 
 # Voice presets selectable in Settings (or VELODESK_VOICE_ENGINE env var)
 VOICE_ENGINES = [
-    ("auto", "자동 최고음질 (중후한 스마트 집사 Qwen3-TTS → Edge 중저음 인준)"),
-    ("qwen3_butler", "로컬 스튜디오 스마트 집사 (중후한 40~50대 남성 · Qwen3-TTS · 무료)"),
-    ("edge_butler", "Edge 중후한 집사 (인준 중저음 튜닝 · GPU 불필요 · 무료)"),
-    ("edge_hyunsu", "Edge 뉴럴 현수 (부드러운 남성 · 무료)"),
-    ("edge_sunhi", "Edge 뉴럴 선희 (여성 · 무료)"),
+    ("auto", "스마트 여성 비서 선희 (48kHz 잡음제거 · 무료 · 추천)"),
+    ("edge_sunhi", "Edge 뉴럴 선희 (차분·똑똑한 여성 · 무료)"),
+    ("edge_hyunsu", "Edge 뉴럴 현수 (차분한 남성 · 무료)"),
+    ("edge_butler", "Edge 중후한 집사 (인준 중저음 · 무료)"),
+    ("qwen3_butler", "로컬 Qwen3-TTS 집사 (오프라인 GPU · 무료)"),
     ("openai", "OpenAI Neural TTS (gpt-4o-mini-tts · API 키)"),
     ("sapi", "Windows 오프라인 기본 음성 (SAPI5 UTF-8)"),
 ]
 
 
 VOICE_SPEEDS = [
-    (1.00, "1.0x 느긋함"),
-    (1.08, "1.08x 약간 빠름"),
-    (1.12, "1.12x 자연·추천"),
-    (1.18, "1.18x 빠름"),
-    (1.25, "1.25x 매우 빠름"),
+    (1.00, "1.0x 차분함"),
+    (1.08, "1.08x 자연·추천"),
+    (1.14, "1.14x 또렷·빠름"),
+    (1.20, "1.20x 빠름"),
 ]
 
 
@@ -128,26 +127,36 @@ def split_sentences(text: str) -> list[str]:
 
 
 def _mp3_to_wav_ram(mp3_bytes: bytes) -> Optional[bytes]:
-    """Decode MP3 bytes to 24kHz mono PCM16 WAV purely in RAM (~20-30ms via PyAV, zero temp files)."""
+    """Decode MP3 bytes to 24kHz mono PCM16 WAV purely in RAM (~20-30ms via PyAV, zero temp files).
+    CRITICAL: Always use frame.to_ndarray() (exact rf.samples) — NEVER bytes(rf.planes[0]) which includes
+    FFmpeg AVX-512 line-size alignment padding bytes (64 bytes of garbage per frame -> severe crackling!)."""
     if not mp3_bytes:
         return None
     try:
         import av
+        import numpy as np
 
         container = av.open(io.BytesIO(mp3_bytes), format="mp3")
         resampler = av.AudioResampler(format="s16", layout="mono", rate=24000)
-        pcm = bytearray()
+        parts: list[np.ndarray] = []
         for frame in container.decode(audio=0):
             for rf in resampler.resample(frame):
-                pcm.extend(bytes(rf.planes[0]))
-        if not pcm:
+                arr = rf.to_ndarray()
+                if arr.size:
+                    parts.append(np.ascontiguousarray(arr.reshape(-1), dtype=np.int16))
+        for rf in resampler.resample(None):
+            arr = rf.to_ndarray()
+            if arr.size:
+                parts.append(np.ascontiguousarray(arr.reshape(-1), dtype=np.int16))
+        if not parts:
             return None
+        pcm = np.concatenate(parts)
         buf = io.BytesIO()
         with wave.open(buf, "wb") as wf:
             wf.setnchannels(1)
             wf.setsampwidth(2)
             wf.setframerate(24000)
-            wf.writeframes(bytes(pcm))
+            wf.writeframes(pcm.tobytes())
         return buf.getvalue()
     except Exception:
         pass
@@ -167,67 +176,120 @@ def _mp3_to_wav_ram(mp3_bytes: bytes) -> Optional[bytes]:
     return None
 
 
-def _tempo_and_trim_wav(wav_bytes: bytes, speed: float = 1.12) -> bytes:
-    """Pitch-preserving time-scale speedup (PyAV atempo) + tight leading/trailing silence trim (~30ms in RAM).
-    Eliminates sluggish pacing and awkward dead air between streamed sentences without altering vocal pitch."""
+def _tempo_and_trim_wav(wav_bytes: bytes, speed: float = 1.08) -> bytes:
+    """Studio anti-crackle mastering pipeline (pure RAM, ~25ms):
+    float32 -> 75Hz highpass -> optional pitch-preserving atempo -> 48kHz native Windows WASAPI rate
+    -> DC removal -> -3 dBFS soft tanh limiter (0 clipped samples) -> 18ms/30ms Hann fade-in/out
+    -> 35ms zero DAC wake/settle pad -> 48kHz Stereo PCM16 WAV (zero resampling static/pop)."""
     if not wav_bytes or len(wav_bytes) < 512:
         return wav_bytes
-    spd = max(0.75, min(1.50, float(speed or 1.12)))
+    spd = max(0.75, min(1.50, float(speed or 1.08)))
+    target_sr = 48000
     try:
         import av
         import numpy as np
 
         ic = av.open(io.BytesIO(wav_bytes), format="wav")
         stream = ic.streams.audio[0]
-        sr = int(stream.rate or 24000)
 
+        g = av.filter.Graph()
+        abuf = g.add_abuffer(template=stream)
+        node = abuf
+        # Convert to float32 mono before any filtering so headroom is unlimited
+        fmt_in = g.add("aformat", "sample_fmts=fltp:channel_layouts=mono")
+        node.link_to(fmt_in)
+        node = fmt_in
+        # Remove sub-75Hz DC/rumble that causes speaker rattle/buzz
+        hp = g.add("highpass", "f=75")
+        node.link_to(hp)
+        node = hp
         if abs(spd - 1.0) >= 0.02:
-            g = av.filter.Graph()
-            abuf = g.add_abuffer(template=stream)
-            atempo = g.add("atempo", f"{spd:.2f}")
-            asink = g.add("abuffersink")
-            abuf.link_to(atempo)
-            atempo.link_to(asink)
-            g.configure()
-            resampler = av.AudioResampler(format="s16", layout="mono", rate=sr)
-            pcm = bytearray()
-            for frame in ic.decode(audio=0):
-                abuf.push(frame)
-                while True:
-                    try:
-                        f = asink.pull()
-                    except Exception:
-                        break
-                    for rf in resampler.resample(f):
-                        pcm.extend(bytes(rf.planes[0]))
-            abuf.push(None)
+            at = g.add("atempo", f"{spd:.2f}")
+            node.link_to(at)
+            node = at
+        # Resample cleanly in float32 to native Windows 48kHz
+        rs = g.add("aresample", f"{target_sr}")
+        node.link_to(rs)
+        node = rs
+        fmt_out = g.add("aformat", f"sample_fmts=flt:channel_layouts=mono:sample_rates={target_sr}")
+        node.link_to(fmt_out)
+        asink = g.add("abuffersink")
+        fmt_out.link_to(asink)
+        g.configure()
+
+        chunks: list[np.ndarray] = []
+        for frame in ic.decode(audio=0):
+            abuf.push(frame)
             while True:
                 try:
                     f = asink.pull()
                 except Exception:
                     break
-                for rf in resampler.resample(f):
-                    pcm.extend(bytes(rf.planes[0]))
-        else:
-            resampler = av.AudioResampler(format="s16", layout="mono", rate=sr)
-            pcm = bytearray()
-            for frame in ic.decode(audio=0):
-                for rf in resampler.resample(frame):
-                    pcm.extend(bytes(rf.planes[0]))
+                arr_f = f.to_ndarray().reshape(-1).astype(np.float32, copy=True)
+                if arr_f.size:
+                    chunks.append(arr_f)
+        abuf.push(None)
+        while True:
+            try:
+                f = asink.pull()
+            except Exception:
+                break
+            arr_f = f.to_ndarray().reshape(-1).astype(np.float32, copy=True)
+            if arr_f.size:
+                chunks.append(arr_f)
 
-        if not pcm:
+        if not chunks:
             return wav_bytes
-        arr = np.frombuffer(bytes(pcm), dtype=np.int16)
-        nz = np.where(np.abs(arr) > 300)[0]
+
+        x = np.concatenate(chunks).astype(np.float32, copy=False)
+        if x.size < 256:
+            return wav_bytes
+
+        # 1. Remove residual DC offset
+        x = x - float(np.mean(x))
+
+        # 2. Tight leading/trailing silence trim with 25ms speech cushion
+        nz = np.where(np.abs(x) > 0.008)[0]
         if nz.size:
-            pad = int(0.035 * sr)
-            arr = arr[max(0, int(nz[0]) - pad) : min(arr.size, int(nz[-1]) + pad)]
+            cushion = int(0.025 * target_sr)
+            x = x[max(0, int(nz[0]) - cushion) : min(x.size, int(nz[-1]) + cushion)]
+
+        if x.size < 256:
+            return wav_bytes
+
+        # 3. Gentle -3 dBFS soft ceiling (tanh) -> zero harsh clipping / speaker crackle
+        peak = float(np.max(np.abs(x)))
+        if peak > 1e-5:
+            target_peak = 0.70  # -3.1 dBFS
+            if peak > target_peak:
+                x = x * (target_peak / peak)
+            elif peak < 0.42:
+                # Gently lift very quiet clips without pushing noise floor
+                x = x * min(1.45, target_peak / peak)
+            x = np.tanh(x * 1.15) / np.tanh(1.15) * 0.72
+
+        # 4. Raised-cosine Hann fade-in (18ms) & fade-out (30ms) -> zero start/end click
+        fi = min(int(0.018 * target_sr), x.size // 4)
+        fo = min(int(0.030 * target_sr), x.size // 4)
+        if fi > 4:
+            x[:fi] *= 0.5 * (1.0 - np.cos(np.pi * np.linspace(0.0, 1.0, fi, dtype=np.float32)))
+        if fo > 4:
+            x[-fo:] *= 0.5 * (1.0 + np.cos(np.pi * np.linspace(0.0, 1.0, fo, dtype=np.float32)))
+
+        # 5. 35ms pure digital zero pad at head & tail so DAC wakes/settles silently
+        pad_n = int(0.035 * target_sr)
+        zero_pad = np.zeros(pad_n, dtype=np.float32)
+        x = np.concatenate((zero_pad, x, zero_pad))
+
+        # 6. Output native 48,000 Hz Stereo PCM16 (exact Windows WASAPI format)
+        pcm16 = np.clip(np.rint(x * 32767.0), -32767, 32767).astype(np.int16)
+        stereo = np.column_stack((pcm16, pcm16)).reshape(-1)
         out = io.BytesIO()
         with wave.open(out, "wb") as wf:
-            wf.setnchannels(1)
+            wf.setnchannels(2)
             wf.setsampwidth(2)
-            wf.setframerate(sr)
-            wf.writeframes(arr.tobytes())
+            wf.setframerate(target_sr)
+            wf.writeframes(stereo.tobytes())
         return out.getvalue()
     except Exception:
         return wav_bytes
@@ -250,7 +312,7 @@ class LocalQwen3TTSManager:
 
     @classmethod
     def is_available(cls) -> bool:
-        return bool(str(AUDIOCPP_SERVER).strip()) and AUDIOCPP_SERVER.is_file() and ((bool(str(QWEN3_VOICEDESIGN_MODEL).strip()) and QWEN3_VOICEDESIGN_MODEL.is_file()) or (bool(str(QWEN3_MODEL).strip()) and QWEN3_MODEL.is_file()))
+        return AUDIOCPP_SERVER.is_file() and (QWEN3_VOICEDESIGN_MODEL.is_file() or QWEN3_MODEL.is_file())
 
     @classmethod
     def active_model_id(cls) -> str:
@@ -348,9 +410,9 @@ class LocalQwen3TTSManager:
 class StreamingVoiceSpeaker:
     """Gapless sentence-by-sentence streaming studio voice speaker with instant barge-in cancel."""
 
-    def __init__(self, preferred_engine: str = "auto", speed: float = 1.12) -> None:
+    def __init__(self, preferred_engine: str = "auto", speed: float = 1.08) -> None:
         self.preferred_engine = preferred_engine or os.environ.get("VELODESK_VOICE_ENGINE", "auto")
-        self.speed = max(0.8, min(1.5, float(speed or 1.12)))
+        self.speed = max(0.8, min(1.5, float(speed or 1.08)))
         self._lock = threading.Lock()
         self._gen = 0  # increments on every stop()/new turn so old threads abort immediately
         self._cancel = threading.Event()
@@ -379,7 +441,7 @@ class StreamingVoiceSpeaker:
         self.preferred_engine = engine_id or "auto"
 
     def set_speed(self, speed: float) -> None:
-        self.speed = max(0.8, min(1.5, float(speed or 1.12)))
+        self.speed = max(0.8, min(1.5, float(speed or 1.08)))
 
     def stop(self) -> None:
         with self._lock:
@@ -592,14 +654,21 @@ class StreamingVoiceSpeaker:
         # Explicit user selection first
         if pref == "sapi":
             return None, "sapi_utf8"
-        if pref in ("edge_butler", "edge_injoon"):
+        if pref in ("auto", "edge_sunhi"):
+            # Tier 1 Default: Broadcast-grade smart, composed, trustworthy female Korean voice
+            # Zero nasal whine, zero vocoder crackle, zero GPU VRAM, mastered to 48kHz Stereo PCM16
+            w = self._synth_edge(
+                sentence,
+                "ko-KR-SunHiNeural" if is_ko else "en-US-AvaMultilingualNeural",
+                cancel_ev,
+                pitch="-3Hz" if is_ko else "-2Hz",
+            )
+            if w:
+                return w, "edge:ko-KR-SunHiNeural" if is_ko else "edge:en-US-AvaMultilingualNeural"
+        elif pref in ("edge_butler", "edge_injoon"):
             w = self._synth_edge(sentence, "ko-KR-InJoonNeural" if is_ko else "en-GB-RyanNeural", cancel_ev, pitch="-10Hz")
             if w:
                 return w, "edge:butler-InJoon"
-        elif pref == "edge_sunhi":
-            w = self._synth_edge(sentence, "ko-KR-SunHiNeural" if is_ko else "en-US-AvaMultilingualNeural", cancel_ev)
-            if w:
-                return w, "edge:ko-KR-SunHiNeural"
         elif pref == "edge_hyunsu":
             w = self._synth_edge(sentence, "ko-KR-HyunsuMultilingualNeural" if is_ko else "en-US-AndrewMultilingualNeural", cancel_ev, pitch="-4Hz")
             if w:
@@ -608,22 +677,20 @@ class StreamingVoiceSpeaker:
             w = self._synth_openai(sentence, cancel_ev)
             if w:
                 return w, "openai:gpt-4o-mini-tts"
-
-        # Auto (and qwen3_butler / qwen3_local): Tier 1 Local CUDA Qwen3-TTS Mature Smart Butler
-        if pref in ("auto", "qwen3_butler", "qwen3_local"):
+        elif pref in ("qwen3_butler", "qwen3_local"):
             w = self._synth_qwen3_local(sentence, is_ko, cancel_ev)
             if w:
                 return w, f"qwen3_local:{LocalQwen3TTSManager.active_model_id()}"
 
-        # Tier 2: Free Native Korean Mature Butler (Edge Neural InJoon deep baritone -10Hz, zero GPU)
-        w = self._synth_edge(sentence, "ko-KR-InJoonNeural" if is_ko else "en-GB-RyanNeural", cancel_ev, pitch="-10Hz")
-        if w:
-            return w, "edge:butler-InJoon"
-
-        # Tier 3: OpenAI Neural TTS fallback
+        # Tier 2: OpenAI Neural TTS fallback (if API key configured)
         w = self._synth_openai(sentence, cancel_ev)
         if w:
             return w, "openai:gpt-4o-mini-tts"
+
+        # Tier 3: Local CUDA Qwen3-TTS offline fallback (if installed)
+        w = self._synth_qwen3_local(sentence, is_ko, cancel_ev)
+        if w:
+            return w, f"qwen3_local:{LocalQwen3TTSManager.active_model_id()}"
 
         # Tier 4: Offline SAPI5 UTF-8
         return None, "sapi_utf8"
