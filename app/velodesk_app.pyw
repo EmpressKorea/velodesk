@@ -2169,6 +2169,11 @@ class VeloDeskDesk(QtWidgets.QWidget):
             self._stop_mic_ui()
         self._rt_voice = None
         if err:
+            self.input_box.clear()
+            if self._live_conv and self.isVisible():
+                self._set_visual_state("listening", "연속 대화 대기 재연결 중...")
+                QtCore.QTimer.singleShot(900, self._on_relisten_requested)
+                return
             self._open_panel(tab=0)
             self._append_chat("error", f"음성 변환 실패: {err}")
             self._set_visual_state("error", "음성 변환 실패")
@@ -2280,6 +2285,17 @@ class VeloDeskDesk(QtWidgets.QWidget):
                 pass
 
         now_ts = time.time()
+        if (
+            self._live_conv
+            and self.isVisible()
+            and not self._recording
+            and not self.runner.is_running
+            and not self.speaker.is_speaking
+            and (now_ts - getattr(self, "_last_standby_kick", 0.0)) >= 3.0
+        ):
+            self._last_standby_kick = now_ts
+            self._on_relisten_requested()
+
         if now_ts - getattr(self, "_last_quota_refresh", 0.0) >= 15.0:
             self._last_quota_refresh = now_ts
             try:
@@ -2336,11 +2352,6 @@ class VeloDeskDesk(QtWidgets.QWidget):
         else:
             self._outside_click_timer.stop()
             self.panel.hide()
-            if self._live_conv:
-                self._set_live_conv(False)
-            self.speaker.stop()
-            if self._recording:
-                self._stop_voice(run_transcribe=False)
         self._resize_window()
 
     def _switch_tab(self, index: int) -> None:
