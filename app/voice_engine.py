@@ -59,9 +59,9 @@ BUTLER_INSTRUCT = os.environ.get(
 
 # Voice presets selectable in Settings (or VELODESK_VOICE_ENGINE env var)
 VOICE_ENGINES = [
-    ("auto", "자동 최고음질 (한·영 네이티브 OpenAI Sage → Edge 선희/Ava · 48kHz)"),
-    ("openai", "OpenAI 네이티브 한·영 여성 비서 (Sage · 영어+한국어 최상)"),
+    ("auto", "자동 최고음질 (한국어 Edge 선희 + 영어 OpenAI Sage · 48kHz)"),
     ("edge_sunhi", "Edge 뉴럴 선희 / Ava (무료 · 48kHz)"),
+    ("openai", "OpenAI 한·영 Sage (API 키 · 48kHz)"),
     ("edge_hyunsu", "Edge 뉴럴 현수 (차분한 남성 · 무료)"),
     ("edge_butler", "Edge 중후한 집사 (인준 중저음 · 무료)"),
     ("qwen3_butler", "로컬 Qwen3-TTS 집사 (오프라인 GPU · 무료)"),
@@ -682,17 +682,17 @@ class StreamingVoiceSpeaker:
         if pref == "sapi":
             return None, "sapi_utf8"
         if pref == "auto":
-            # Tier 1 Default: Native bilingual Korean + American English (OpenAI gpt-4o-mini-tts 'sage')
-            # Eliminates robotic English pronunciation inside Korean AND delivers native English!
-            w = self._synth_openai(sentence, cancel_ev)
-            if w:
-                return w, "openai:gpt-4o-mini-tts:sage"
-            # Free fallback: ko-KR-SunHiNeural (naturalized tech terms) for Korean, unpitched native en-US-AvaMultilingualNeural for English
+            # Hybrid Best-of-Both:
+            # - Korean -> crisp native Seoul Korean `ko-KR-SunHiNeural` (-3Hz, 1.08x, free)
+            # - English -> native American English `openai:gpt-4o-mini-tts:sage` (fallback unpitched `en-US-AvaMultilingualNeural`)
             if is_ko:
                 w = self._synth_edge(_naturalize_ko_monolingual(sentence), "ko-KR-SunHiNeural", cancel_ev, pitch="-3Hz")
                 if w:
                     return w, "edge:ko-KR-SunHiNeural"
             else:
+                w = self._synth_openai(sentence, cancel_ev)
+                if w:
+                    return w, "openai:gpt-4o-mini-tts:sage"
                 w = self._synth_edge(sentence, "en-US-AvaMultilingualNeural", cancel_ev, pitch="+0Hz", force_rate=1.0)
                 if w:
                     return w, "edge:en-US-AvaMultilingualNeural"
