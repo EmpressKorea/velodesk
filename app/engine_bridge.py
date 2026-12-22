@@ -255,6 +255,15 @@ class CommandRunner:
             cb.on_done(False, err or out)
             return
 
+        if cmd == "/tv":
+            import tv_control
+            cb.on_status("running", f"스마트 TV · {arg or '스캔'}")
+            ok_tv, msg_tv = tv_control.handle_tv_slash_command(arg)
+            cb.on_log("ai" if ok_tv else "error", msg_tv)
+            cb.on_status("done" if ok_tv else "error", "TV 완료" if ok_tv else "TV 확인 필요")
+            cb.on_done(ok_tv, msg_tv)
+            return
+
         if cmd in ("/yt", "/youtube"):
             if not arg:
                 cb.on_log("error", "사용법: /yt <검색어>")

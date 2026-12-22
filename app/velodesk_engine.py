@@ -694,6 +694,43 @@ def _build_tools(mode: str) -> list[dict]:
         {
             "type": "function",
             "function": {
+                "name": "smart_tv_control",
+                "description": (
+                    "Auto-discover, pair, and control Google TV / Android TV and Apple TV on the same local network. "
+                    "Supports: power_on, power_off, open_app (youtube/netflix/disney/tving/coupang/wavve/watcha/prime/appletv/spotify/twitch/home), "
+                    "play_youtube (searches YouTube and immediately plays the video on TV), "
+                    "search (search inside YouTube, Netflix, Google TV global search, or active TV app), "
+                    "type_text (type text via native TV IME keyboard), "
+                    "navigate (chained multi-step D-pad/remote movement like ['right','right','right','down','ok']), "
+                    "scan, pair_start, pair_finish."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": [
+                                "scan", "status", "pair_start", "pair_finish",
+                                "power_on", "power_off", "power_toggle",
+                                "open_app", "play_youtube", "search", "type_text", "navigate",
+                                "vol_up", "vol_down", "mute", "play_pause", "back", "home",
+                            ],
+                        },
+                        "target": {"type": "string"},
+                        "app": {"type": "string"},
+                        "query": {"type": "string"},
+                        "keys": {"type": "array", "items": {"type": "string"}},
+                        "text": {"type": "string"},
+                        "submit": {"type": "boolean", "default": True},
+                        "count": {"type": "integer", "default": 1},
+                    },
+                    "required": ["action"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
                 "name": "media_volume",
                 "description": "Control system volume or media playback immediately.",
                 "parameters": {
@@ -743,6 +780,10 @@ def _friendly_step_label(name: str, args: dict) -> str:
         return "클립보드 " + ("읽기" if args.get("action") == "get" else "복사")
     if name == "media_volume":
         return f"오디오/미디어 · {args.get('action', '')}"
+    if name == "smart_tv_control":
+        act = str(args.get("action") or "")
+        extra = str(args.get("app") or args.get("query") or (" ".join(args.get("keys") or [])[:24]) or "")
+        return f"스마트 TV · {act}{(' ' + extra) if extra else ''}"
     return name
 
 
@@ -920,6 +961,20 @@ def _execute_tool(
             ok, msg, _ = fast_actions.execute_fast_intent({"kind": "media", "action": act, "label": act})
         return json.dumps({"ok": ok, "message": msg}, ensure_ascii=False), None
 
+    if name == "smart_tv_control":
+        import tv_control
+        res = tv_control.execute_tv_action(
+            action=str(args.get("action") or "status"),
+            target=str(args.get("target") or ""),
+            app=str(args.get("app") or ""),
+            query=str(args.get("query") or ""),
+            keys=args.get("keys"),
+            text=str(args.get("text") or ""),
+            submit=bool(args.get("submit", True)),
+            count=int(args.get("count") or 1),
+        )
+        return json.dumps(res, ensure_ascii=False)[:2400], None
+
     return json.dumps({"ok": False, "error": f"unknown tool: {name}"}), None
 
 
@@ -946,7 +1001,8 @@ def _system_prompt(mode: str, desktop_ctx: str, steer_from: str = "") -> str:
             "2) SEARCH WHEN UNCERTAIN: Whenever you don't know a fact, recent release, error fix, app setting, or link, call web_search immediately instead of guessing.\n"
             "3) YOUTUBE: Call youtube_search ONCE with auto_play=true. If the user writes in Korean and did NOT ask for English, use a natural Korean query + lang='ko' (never literal English). Only use lang='en' when English is explicitly requested.\n"
             "4) DESKTOP SPEED: Batch steps in desktop_act or desktop_script; prefer element/name/text over pixel guessing. Never enter passwords or make payments.\n"
-            "5) Reply naturally and concisely in Korean (1-3 sentences, clean Markdown)."
+            "5) SMART TV CONTROL (Google TV & Apple TV): Use `smart_tv_control` for TV power, YouTube/Netflix/Disney+/etc., TV search, YouTube playback on TV, multi-step D-pad movement (e.g. keys=['right','right','down','ok']), and one-time PIN pairing (`pair_start` -> `pair_finish`).\n"
+            "6) Reply naturally and concisely in Korean (1-3 sentences, clean Markdown)."
         )
     parts = [base, f"Current local time: {now_str}"]
     if desktop_ctx:

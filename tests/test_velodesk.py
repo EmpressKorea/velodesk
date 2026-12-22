@@ -68,8 +68,19 @@ def test_flow_json_schema() -> None:
     print("PASS test_flow_json_schema")
 
 
+def test_tv_control_parser() -> None:
+    import tv_control
+    assert tv_control._parse_key_sequence("오른쪽 3번, 아래 2번, 확인") == ["right", "right", "right", "down", "down", "ok"]
+    assert tv_control._parse_key_sequence([{"key": "left", "count": 2}, {"key": "play"}]) == ["left", "left", "play"]
+    assert tv_control._resolve_app("넷플릭스")[0] == "netflix"
+    assert tv_control._resolve_app("유튜브")[0] == "youtube"
+    assert tv_control._resolve_app("디즈니플러스")[0] == "disney"
+    print("PASS test_tv_control_parser")
+
+
 if __name__ == "__main__":
     test_fast_actions_parser()
     test_multi_router_catalog_and_config()
     test_flow_json_schema()
+    test_tv_control_parser()
     print("ALL VELODESK TESTS PASSED")
