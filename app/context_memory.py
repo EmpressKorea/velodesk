@@ -1,26 +1,40 @@
-"""VeloDesk Structured Conversational & Environment Context Engine.
+"""VeloDesk Structured Conversational Memory & Verified-Success Long-Term Learning Engine.
 
-Replaces brittle keyword/regex routing with genuine multi-turn discourse memory:
-  - Episodic turn memory (last 12 turns) storing user utterance, clean assistant reply,
-    AND exact structured tool-action traces (device, app, query/title, outcome).
-  - Derived live focus state (focus_device, focus_app, focus_media, focus_project, recent_entities)
-    updated strictly from real executed actions + 0 ms cached live Smart TV state.
-  - Lightweight JSON persistence (30 min TTL) so restarts never cause conversational amnesia.
-  - Context-aware PC screen pre-capture guard so generic pronouns ('이거/저기/화면/눌러')
-    never inject a misleading PC Chrome screenshot when the user is conversing about another device.
+3-Tier Architecture:
+  1. Short-Term Working Context (last 12 episodic turns, 30 min TTL):
+     Stores exact user utterances, clean assistant replies, AND structured tool-action traces
+     (device, app, media title, outcome) + 0 ms live Smart TV state.
+  2. Verified-Success Long-Term Memory (local SQLite `memory.db`, 90-day retention):
+     - Auto-redacts secrets/API keys/passwords/card numbers BEFORE writing to disk.
+     - NEVER learns from errors or rejected actions!
+       * Any failed tool execution -> `failed` (excluded from learning).
+       * Any turn followed by user correction/rejection ("아니", "그거 말고", "꺼라고", "잘못", "안 나와")
+         automatically downgrades the prior `pending` turn to `corrected` (excluded from learning).
+       * Only problem-free turns confirmed by positive feedback, natural continuation, or 45s clean
+         playback/idle are promoted to `verified_ok` and used for preference learning & recall!
+  3. Fast Millisecond Recall (`recall_verified` + compact `build_learned_summary`):
+     Lets both cloud AIs and local Ollama (`velodesk-brain`) recall verified past media, habits,
+     and conversations ("아까 아침에 들던 클래식", "어제 TV에서 보던 영상") with zero token bloat.
 """
 from __future__ import annotations
 
 import json
 import re
+import sqlite3
 import threading
 import time
+from contextlib import contextmanager
+from datetime import datetime
+from pathlib import Path
 from typing import Any, Optional
 
 import win_native
 
 _CONTEXT_FILE = win_native.data_dir() / "session-context.json"
-_FOCUS_TTL_S = 1800.0  # 30 minutes
+_MEMORY_DB_FILE = win_native.data_dir() / "memory.db"
+_FOCUS_TTL_S = 1800.0   # 30 minutes short-term working focus
+_VERIFY_DELAY_S = 45.0  # clean seconds without correction before auto-promoting pending -> verified_ok
+_RETENTION_DAYS = 90
 _MAX_TURNS = 12
 _MAX_ENTITIES = 8
 
@@ -48,6 +62,34 @@ _GENERAL_SCREEN_RE = re.compile(
     r"에러|오류|읽어|요약해|어디\s*있|표시해|안내해|창\s*보|보고\s*|screen|click|this\s+window|what(?:'s| is)\s+on)",
     re.I,
 )
+
+# Detects user corrections / complaints / rejections of the IMMEDIATELY preceding turn so mistakes are NEVER learned!
+_CORRECTION_RE = re.compile(
+    r"(?:^|\s)(?:아니(?:야|요|지|라고)?|그거\s*말고|이거\s*말고|컴퓨터\s*말고|pc\s*말고|피씨\s*말고|"
+    r"잘못|틀렸|이상해|엉뚱한|왜\s*(?:컴퓨터|pc|피씨|크롬|티비|tv|이걸|그걸)|"
+    r"꺼라고|끄라고|들으면\s*안\s*돼|틀면\s*안\s*돼|안\s*됐|안\s*돼|안\s*나와|안\s*켜|안\s*꺼|작동\s*안|"
+    r"멈춰\s*버렸|멈췄어|못\s*알아듣|못\s*알아들|이해\s*못|다시\s*해|취소해|wrong|not\s+that|stop\s+that)",
+    re.I,
+)
+_POSITIVE_ACK_RE = re.compile(
+    r"(?:고마워|감사|좋아|완벽|잘했|맞아|응\s*됐어|오케이|굿|thanks|thank\s+you|perfect|great|nice)",
+    re.I,
+)
+
+_SECRET_PATTERNS = (
+    re.compile(r"(?i)(api[_-]?key|secret|token|password|passwd|pwd|authorization|bearer)\s*[:=]\s*['\"]?([^\s'\",;]{6,})"),
+    re.compile(r"\b(?:sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[A-Za-z0-9-]{12,})\b"),
+    re.compile(r"\b(?:\d{4}[-\s]?){3}\d{4}\b"),  # 16-digit card numbers
+)
+
+
+def redact_secrets(text: str) -> str:
+    """Mask API keys, passwords, tokens, and card numbers before persisting any conversation."""
+    s = str(text or "")
+    s = _SECRET_PATTERNS[0].sub(lambda m: f"{m.group(1)}=[REDACTED]", s)
+    for pat in _SECRET_PATTERNS[1:]:
+        s = pat.sub("[REDACTED]", s)
+    return s
 
 
 def _friendly_tv_app(raw_app: str) -> str:
@@ -156,6 +198,13 @@ def summarize_tool_execution(fn_name: str, fn_args: dict[str, Any], result_text:
         rec["summary"] = f"workspace_lookup({fn_args.get('action', 'summary')}, '{proj[:50]}')"
         return rec
 
+    if fn_name == "recall_memory":
+        q = str(fn_args.get("query") or fn_args.get("action") or "")
+        rec["target"] = ""
+        rec["app"] = "memory"
+        rec["summary"] = f"recall_memory('{q[:40]}')"
+        return rec
+
     if fn_name == "remote_device_control":
         tgt = str(fn_args.get("target") or fn_args.get("host") or "")
         cmd = str(fn_args.get("command") or fn_args.get("action") or "")
@@ -182,10 +231,321 @@ def summarize_tool_execution(fn_name: str, fn_args: dict[str, Any], result_text:
     return rec
 
 
-class ConversationMemory:
-    """Thread-safe episodic conversation & environment state shared across all AI engines."""
+class VerifiedMemoryStore:
+    """Local-only SQLite long-term conversation & verified-success preference store.
+    Only `verified_ok` rows are ever recalled or learned from; `failed` and `corrected` rows
+    are strictly quarantined so mistakes NEVER poison future behavior."""
 
-    def __init__(self) -> None:
+    def __init__(self, db_path: Optional[Path] = None) -> None:
+        self._path = Path(db_path) if db_path else _MEMORY_DB_FILE
+        self._lock = threading.Lock()
+        self._init_db()
+
+    @contextmanager
+    def _connect(self):
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self._path), timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
+
+    def _init_db(self) -> None:
+        with self._lock:
+            try:
+                with self._connect() as conn:
+                    conn.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS episodes (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            ts REAL NOT NULL,
+                            date_str TEXT NOT NULL,
+                            time_str TEXT NOT NULL,
+                            user_text TEXT NOT NULL,
+                            assistant_text TEXT NOT NULL,
+                            actions_json TEXT NOT NULL,
+                            device TEXT NOT NULL DEFAULT '',
+                            app TEXT NOT NULL DEFAULT '',
+                            media_title TEXT NOT NULL DEFAULT '',
+                            quality_status TEXT NOT NULL DEFAULT 'pending',
+                            note TEXT NOT NULL DEFAULT ''
+                        )
+                        """
+                    )
+                    conn.execute("CREATE INDEX IF NOT EXISTS idx_ep_status_ts ON episodes(quality_status, ts DESC)")
+                    conn.execute("CREATE INDEX IF NOT EXISTS idx_ep_date ON episodes(date_str)")
+                    conn.execute("CREATE INDEX IF NOT EXISTS idx_ep_device ON episodes(device)")
+                    cutoff = time.time() - (_RETENTION_DAYS * 86400)
+                    conn.execute("DELETE FROM episodes WHERE ts < ?", (cutoff,))
+            except Exception:
+                pass
+
+    def promote_aged_pending(self, now_ts: Optional[float] = None) -> int:
+        """Promote pending problem-free turns older than _VERIFY_DELAY_S to verified_ok."""
+        now = now_ts if now_ts is not None else time.time()
+        cutoff = now - _VERIFY_DELAY_S
+        with self._lock:
+            try:
+                with self._connect() as conn:
+                    cur = conn.execute(
+                        "UPDATE episodes SET quality_status='verified_ok', note='clean_timeout_verified' "
+                        "WHERE quality_status='pending' AND ts <= ?",
+                        (cutoff,),
+                    )
+                    return int(cur.rowcount or 0)
+            except Exception:
+                return 0
+
+    def handle_incoming_feedback(self, user_text: str, now_ts: Optional[float] = None) -> str:
+        """Evaluate whether the user's new utterance corrects or confirms the immediately preceding
+        pending turn. Returns 'corrected' | 'confirmed' | 'neutral'."""
+        now = now_ts if now_ts is not None else time.time()
+        txt = (user_text or "").strip()
+        is_corr = bool(_CORRECTION_RE.search(txt))
+        is_pos = bool(_POSITIVE_ACK_RE.search(txt)) and (not is_corr)
+        with self._lock:
+            try:
+                with self._connect() as conn:
+                    row = conn.execute(
+                        "SELECT id, ts FROM episodes WHERE quality_status='pending' ORDER BY id DESC LIMIT 1"
+                    ).fetchone()
+                    if not row:
+                        return "neutral"
+                    age = now - float(row["ts"])
+                    if is_corr and age <= 180.0:
+                        conn.execute(
+                            "UPDATE episodes SET quality_status='corrected', note=? WHERE id=?",
+                            (f"user_correction: {redact_secrets(txt)[:80]}", row["id"]),
+                        )
+                        return "corrected"
+                    if is_pos:
+                        conn.execute(
+                            "UPDATE episodes SET quality_status='verified_ok', note='user_confirmed' WHERE id=?",
+                            (row["id"],),
+                        )
+                        return "confirmed"
+                    conn.execute(
+                        "UPDATE episodes SET quality_status='verified_ok', note='clean_progression' WHERE id=?",
+                        (row["id"],),
+                    )
+                    return "confirmed"
+            except Exception:
+                return "neutral"
+
+    def insert_episode(
+        self,
+        user_text: str,
+        assistant_text: str,
+        actions: list[dict[str, Any]],
+        had_error: bool = False,
+        now_ts: Optional[float] = None,
+    ) -> tuple[int, str]:
+        """Insert a redacted episode with strict quality gating."""
+        now = now_ts if now_ts is not None else time.time()
+        dt = datetime.fromtimestamp(now)
+        safe_u = redact_secrets(user_text)[:500]
+        safe_a = redact_secrets(assistant_text)[:700]
+
+        any_tool_failed = had_error or any(not bool(a.get("ok", True)) for a in actions)
+        hollow_err = bool(re.search(r"(?:오류|실패|찾지 못했|연결할 수 없|지원하지 않)", safe_a)) and not actions
+
+        device = ""
+        app = ""
+        media = ""
+        for a in reversed(actions):
+            if not device and a.get("target"):
+                device = str(a["target"])
+            if not app and a.get("app"):
+                app = str(a["app"])
+            if not media and a.get("entity"):
+                media = redact_secrets(str(a["entity"]))[:140]
+
+        if any_tool_failed or hollow_err:
+            status = "failed"
+            note = "tool_or_exec_error"
+        elif _CORRECTION_RE.search(safe_u):
+            status = "pending"
+            note = "repair_action_pending"
+        elif _POSITIVE_ACK_RE.search(safe_u) and not actions:
+            status = "verified_ok"
+            note = "positive_ack"
+        else:
+            status = "pending"
+            note = "awaiting_verification"
+
+        safe_acts = [
+            {
+                "tool": str(a.get("tool") or ""),
+                "ok": bool(a.get("ok", True)),
+                "target": str(a.get("target") or ""),
+                "app": str(a.get("app") or ""),
+                "entity": redact_secrets(str(a.get("entity") or ""))[:120],
+                "summary": redact_secrets(str(a.get("summary") or ""))[:180],
+            }
+            for a in actions[:6]
+        ]
+
+        with self._lock:
+            try:
+                with self._connect() as conn:
+                    cur = conn.execute(
+                        """
+                        INSERT INTO episodes
+                        (ts, date_str, time_str, user_text, assistant_text, actions_json, device, app, media_title, quality_status, note)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            now,
+                            dt.strftime("%Y-%m-%d"),
+                            dt.strftime("%H:%M:%S"),
+                            safe_u,
+                            safe_a,
+                            json.dumps(safe_acts, ensure_ascii=False),
+                            device,
+                            app,
+                            media,
+                            status,
+                            note,
+                        ),
+                    )
+                    return int(cur.lastrowid or 0), status
+            except Exception:
+                return 0, "error"
+
+    def recall_verified(
+        self,
+        action: str = "search",
+        query: str = "",
+        device: str = "",
+        days: int = 30,
+        limit: int = 8,
+    ) -> dict[str, Any]:
+        """Recall ONLY verified-success (`verified_ok`) history, media, or learned preferences."""
+        self.promote_aged_pending()
+        act = (action or "search").strip().lower()
+        lim = max(1, min(20, int(limit or 8)))
+        since_ts = time.time() - max(1, int(days or 30)) * 86400
+
+        with self._lock:
+            try:
+                with self._connect() as conn:
+                    if act == "stats":
+                        rows = conn.execute(
+                            "SELECT quality_status, COUNT(*) AS cnt FROM episodes GROUP BY quality_status"
+                        ).fetchall()
+                        counts = {str(r["quality_status"]): int(r["cnt"]) for r in rows}
+                        return {
+                            "ok": True,
+                            "db_path": str(self._path),
+                            "verified_ok": counts.get("verified_ok", 0),
+                            "pending": counts.get("pending", 0),
+                            "corrected_excluded": counts.get("corrected", 0),
+                            "failed_excluded": counts.get("failed", 0),
+                            "total": sum(counts.values()),
+                        }
+
+                    if act == "preferences":
+                        devs = conn.execute(
+                            "SELECT device, app, COUNT(*) AS cnt FROM episodes "
+                            "WHERE quality_status='verified_ok' AND ts >= ? AND device != '' "
+                            "GROUP BY device, app ORDER BY cnt DESC LIMIT 6",
+                            (since_ts,),
+                        ).fetchall()
+                        medias = conn.execute(
+                            "SELECT media_title, device, app, COUNT(*) AS cnt, MAX(date_str) AS last_date FROM episodes "
+                            "WHERE quality_status='verified_ok' AND ts >= ? AND media_title != '' "
+                            "GROUP BY media_title, device ORDER BY cnt DESC, MAX(ts) DESC LIMIT ?",
+                            (since_ts, lim),
+                        ).fetchall()
+                        return {
+                            "ok": True,
+                            "top_devices": [dict(r) for r in devs],
+                            "top_verified_media": [dict(r) for r in medias],
+                        }
+
+                    if act == "recent_media":
+                        sql = (
+                            "SELECT date_str, time_str, device, app, media_title, user_text FROM episodes "
+                            "WHERE quality_status='verified_ok' AND ts >= ? AND media_title != '' "
+                        )
+                        params: list[Any] = [since_ts]
+                        if device:
+                            sql += "AND device = ? "
+                            params.append(device.lower())
+                        if query:
+                            like = f"%{query.strip()}%"
+                            sql += "AND (media_title LIKE ? OR user_text LIKE ? OR app LIKE ?) "
+                            params.extend([like, like, like])
+                        sql += "ORDER BY ts DESC LIMIT ?"
+                        params.append(lim)
+                        rows = conn.execute(sql, params).fetchall()
+                        return {"ok": True, "count": len(rows), "items": [dict(r) for r in rows]}
+
+                    sql = (
+                        "SELECT date_str, time_str, device, app, media_title, user_text, assistant_text, actions_json "
+                        "FROM episodes WHERE quality_status='verified_ok' AND ts >= ? "
+                    )
+                    params = [since_ts]
+                    if device:
+                        sql += "AND device = ? "
+                        params.append(device.lower())
+                    q = (query or "").strip()
+                    if q:
+                        tokens = [t for t in re.split(r"\s+", q) if len(t) >= 1][:5]
+                        for tok in tokens:
+                            like = f"%{tok}%"
+                            sql += "AND (user_text LIKE ? OR assistant_text LIKE ? OR media_title LIKE ? OR app LIKE ? OR actions_json LIKE ?) "
+                            params.extend([like, like, like, like, like])
+                    sql += "ORDER BY ts DESC LIMIT ?"
+                    params.append(lim)
+                    rows = conn.execute(sql, params).fetchall()
+                    out = []
+                    for r in rows:
+                        d = dict(r)
+                        try:
+                            acts = json.loads(d.pop("actions_json") or "[]")
+                            d["actions"] = [a.get("summary", "") for a in acts if a.get("summary")]
+                        except Exception:
+                            d["actions"] = []
+                        out.append(d)
+                    return {"ok": True, "count": len(out), "matches": out}
+            except Exception as e:
+                return {"ok": False, "error": str(e)}
+
+    def build_learned_summary(self, max_chars: int = 480) -> str:
+        """Synthesize a lean, verified-only preference & recent-media card (0 failed/corrected data!)."""
+        self.promote_aged_pending()
+        prefs = self.recall_verified(action="preferences", days=30, limit=5)
+        if not prefs.get("ok"):
+            return ""
+        devs = prefs.get("top_devices") or []
+        medias = prefs.get("top_verified_media") or []
+        if not devs and not medias:
+            return ""
+        lines = ["[VERIFIED LEARNED HABITS (from problem-free successful turns only)]"]
+        if devs:
+            dev_bits = [f"{d['device'].upper()}/{d['app']}({d['cnt']}x)" for d in devs[:4]]
+            lines.append("- Preferred verified devices/apps: " + ", ".join(dev_bits))
+        if medias:
+            m_bits = [f"'{m['media_title'][:42]}' ({m['device'] or m['app']}, {m['last_date']})" for m in medias[:4]]
+            lines.append("- Recently enjoyed verified items: " + " · ".join(m_bits))
+        return "\n".join(lines)[:max_chars]
+
+    def clear_all(self) -> None:
+        with self._lock:
+            try:
+                with self._connect() as conn:
+                    conn.execute("DELETE FROM episodes")
+            except Exception:
+                pass
+
+
+class ConversationMemory:
+    """Thread-safe episodic conversation & environment state + verified-success long-term memory."""
+
+    def __init__(self, db_path: Optional[Path] = None) -> None:
         self._lock = threading.Lock()
         self._turns: list[dict[str, Any]] = []
         self._focus_device: str = ""   # "tv" | "pc" | "remote" | ""
@@ -194,6 +554,7 @@ class ConversationMemory:
         self._focus_project: str = ""
         self._focus_wall_ts: float = 0.0
         self._recent_entities: list[str] = []
+        self.store = VerifiedMemoryStore(db_path=db_path)
         self._load_persisted()
 
     def _load_persisted(self) -> None:
@@ -234,6 +595,7 @@ class ConversationMemory:
             pass
 
     def clear(self) -> None:
+        """Clear short-term working session ONLY (long-term verified memory is preserved)."""
         with self._lock:
             self._turns.clear()
             self._focus_device = ""
@@ -243,6 +605,10 @@ class ConversationMemory:
             self._focus_wall_ts = 0.0
             self._recent_entities.clear()
             self._persist_locked()
+
+    def clear_long_term(self) -> None:
+        self.clear()
+        self.store.clear_all()
 
     def set_focus(self, device: str, app: str = "", media: str = "") -> None:
         with self._lock:
@@ -269,6 +635,8 @@ class ConversationMemory:
             self._recent_entities = self._recent_entities[-_MAX_ENTITIES:]
 
     def apply_action(self, rec: dict[str, Any]) -> None:
+        if not bool(rec.get("ok", True)):
+            return
         with self._lock:
             tool = str(rec.get("tool") or "")
             tgt = str(rec.get("target") or "")
@@ -305,25 +673,33 @@ class ConversationMemory:
         user_text: str,
         assistant_text: str,
         actions: Optional[list[dict[str, Any]]] = None,
-    ) -> None:
+        had_error: bool = False,
+        now_ts: Optional[float] = None,
+    ) -> str:
+        """Record turn in short-term working memory AND verified-success long-term SQLite store.
+        Returns the quality_status assigned ('pending' | 'verified_ok' | 'failed')."""
         u = (user_text or "").strip()
         a = (assistant_text or "").strip()
         if a.startswith("__SILENT_PLAY__:"):
             a = a[len("__SILENT_PLAY__:"):].strip()
         if not u and not a:
-            return
+            return "ignored"
         act_list = list(actions or [])
+
+        self.store.handle_incoming_feedback(u, now_ts=now_ts)
+        _ep_id, status = self.store.insert_episode(u, a, act_list, had_error=had_error, now_ts=now_ts)
+
         with self._lock:
             self._turns.append({
                 "ts": time.strftime("%H:%M:%S"),
-                "user": u[:360],
-                "assistant": a[:480],
+                "user": redact_secrets(u)[:360],
+                "assistant": redact_secrets(a)[:480],
                 "actions": [
                     {
                         "tool": str(x.get("tool") or ""),
                         "target": str(x.get("target") or ""),
                         "app": str(x.get("app") or ""),
-                        "summary": str(x.get("summary") or "")[:160],
+                        "summary": redact_secrets(str(x.get("summary") or ""))[:160],
                     }
                     for x in act_list[:6]
                 ],
@@ -331,6 +707,7 @@ class ConversationMemory:
             if len(self._turns) > _MAX_TURNS:
                 self._turns = self._turns[-_MAX_TURNS:]
             self._persist_locked()
+        return status
 
     def get_state(self) -> dict[str, Any]:
         with self._lock:
@@ -350,9 +727,6 @@ class ConversationMemory:
         return self.get_state()["focus_device"] == "tv"
 
     def should_auto_capture_pc_screen(self, user_text: str, mode: str = "act") -> bool:
-        """Only auto-attach a PC screenshot when the user is actually referring to the PC screen.
-        When conversation focus is Smart TV, generic words like '이거/저기/화면/눌러' refer to the TV,
-        NOT PC Chrome — unless the user explicitly mentions the PC/computer screen/window."""
         if mode == "guide":
             return True
         if self.is_tv_focus():
@@ -364,8 +738,6 @@ class ConversationMemory:
         fallback_history: Optional[list[dict[str, str]]] = None,
         max_turns: int = 10,
     ) -> list[dict[str, str]]:
-        """Build rich multi-turn LLM messages that include factual [Executed: ...] traces
-        so the AI genuinely remembers what device, app, video, or project each turn acted on."""
         with self._lock:
             turns = list(self._turns[-max_turns:])
 
@@ -390,12 +762,13 @@ class ConversationMemory:
                 msgs.append({"role": "assistant", "content": asst})
         return msgs
 
+    def build_learned_summary(self, max_chars: int = 480) -> str:
+        return self.store.build_learned_summary(max_chars=max_chars)
+
     def build_context_block(self, desktop_ctx: str = "") -> str:
-        """Build a live, non-hardcoded conversational & environment state block for the system prompt."""
         st = self.get_state()
         lines = ["[CONVERSATION & ENVIRONMENT STATE]"]
 
-        # 1. Active conversational focus
         fdev = st["focus_device"]
         if fdev == "tv":
             age_s = int(st["focus_age_s"] or 0)
@@ -420,7 +793,6 @@ class ConversationMemory:
         else:
             lines.append("- Current conversation focus: None yet (fresh topic)")
 
-        # 2. Live Smart TV state (0 ms non-blocking RAM check of active socket)
         try:
             import tv_control
             snap = tv_control.get_live_tv_snapshot()
@@ -440,12 +812,57 @@ class ConversationMemory:
         if st["recent_entities"]:
             lines.append("- Recently mentioned items/topics: " + " · ".join(st["recent_entities"][-6:]))
 
-        # 3. PC desktop window state (clearly labeled as PC so LLM never conflates PC Chrome with TV!)
         if desktop_ctx:
             compact_pc = " / ".join(ln.strip() for ln in desktop_ctx.splitlines() if ln.strip())
             lines.append(f"- PC Desktop windows (separate from Smart TV): {compact_pc[:360]}")
 
+        learned = self.store.build_learned_summary(max_chars=420)
+        if learned:
+            lines.append("")
+            lines.append(learned)
+
         return "\n".join(lines)
+
+
+def handle_memory_slash_command(arg_str: str) -> tuple[bool, str]:
+    """Handle `/memory [status|recent|search <q>|clear]` slash commands."""
+    raw = (arg_str or "").strip()
+    mem = get_memory()
+    if not raw or raw.lower() in ("status", "stats", "상태"):
+        st = mem.store.recall_verified(action="stats")
+        if not st.get("ok"):
+            return False, str(st.get("error") or "기억 조회 실패")
+        return True, (
+            f"**VeloDesk 검증 성공 기억(Verified Memory) 상태**\n"
+            f"- 학습 완료(`verified_ok`): **{st['verified_ok']}건** · 검증 대기(`pending`): `{st['pending']}건`\n"
+            f"- 자동 제외됨 — 사용자 수정(`corrected`): `{st['corrected_excluded']}건` · 실패(`failed`): `{st['failed_excluded']}건`\n"
+            f"- 저장 위치: `{st['db_path']}` (로컬 전용 · 민감정보 자동 마스킹 · 90일 보관)"
+        )
+    parts = raw.split(None, 1)
+    sub = parts[0].lower()
+    rest = parts[1].strip() if len(parts) > 1 else ""
+    if sub in ("clear", "reset", "삭제", "초기화"):
+        mem.clear_long_term()
+        return True, "장기 대화 기록과 학습된 선호도를 모두 초기화했습니다."
+    if sub in ("recent", "media", "최근"):
+        res = mem.store.recall_verified(action="recent_media", query=rest, days=30, limit=8)
+        items = res.get("items") or []
+        if not items:
+            return True, "아직 검증된 미디어/재생 기록이 없습니다."
+        lines = ["**최근 검증된 성공 재생 기록:**"]
+        for it in items:
+            lines.append(f"- `{it['date_str']} {it['time_str']}` [{it['device'] or it['app']}] **{it['media_title']}**")
+        return True, "\n".join(lines)
+    q = rest if sub in ("search", "검색", "find") else raw
+    res = mem.store.recall_verified(action="search", query=q, days=90, limit=8)
+    matches = res.get("matches") or []
+    if not matches:
+        return True, f"검증된 대화 기록에서 '{q}' 관련 항목을 찾지 못했습니다."
+    lines = [f"**'{q}' 검증된 과거 대화 검색 결과 ({len(matches)}건):**"]
+    for m in matches:
+        act_str = f" · {', '.join(m['actions'][:2])}" if m.get("actions") else ""
+        lines.append(f"- `{m['date_str']} {m['time_str']}` {m['user_text'][:70]}{act_str}")
+    return True, "\n".join(lines)
 
 
 _MEMORY = ConversationMemory()

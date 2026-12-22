@@ -227,6 +227,50 @@ def test_workspace_memory_indexing_and_redaction() -> None:
     print("PASS test_workspace_memory_indexing_and_redaction")
 
 
+def test_verified_success_only_learning() -> None:
+    import tempfile
+    import time as _t
+    import context_memory as cm
+
+    with tempfile.TemporaryDirectory() as td:
+        db_file = Path(td) / "test_memory.db"
+        mem = cm.ConversationMemory(db_path=db_file)
+        t0 = _t.time() - 200.0
+
+        # 1. Failed action -> marked 'failed', MUST NEVER be learned or recalled!
+        bad_act = cm.summarize_tool_execution("smart_tv_control", {"action": "play_youtube", "query": "broken_vid"}, json.dumps({"ok": False, "error": "timeout"}))
+        st_fail = mem.record_turn("티비에 고장난 영상 틀어줘", "연결 실패", [bad_act], had_error=True, now_ts=t0)
+        assert st_fail == "failed", st_fail
+
+        # 2. Mistaken action followed by user correction -> prior pending downgraded to 'corrected', NEVER learned!
+        wrong_act = cm.summarize_tool_execution("youtube_search", {"query": "wrong_pc_song"}, json.dumps({"ok": True, "played": {"title": "Wrong PC Song"}}))
+        st_wrong = mem.record_turn("유튜브 틀어줘", "PC 크롬에서 틀었어요", [wrong_act], now_ts=t0 + 10)
+        assert st_wrong == "pending", st_wrong
+        repair_act = cm.summarize_tool_execution("smart_tv_control", {"action": "play_youtube", "query": "바이올린 클래식"}, json.dumps({"ok": True, "device": "거실 TV", "app": "YouTube", "title": "Vivaldi Violin Classics"}))
+        mem.record_turn("아니 컴퓨터 말고 티비에서 바이올린 클래식 틀어줘", "거실 TV에서 틀어드렸어요", [repair_act], now_ts=t0 + 20)
+
+        # 3. User confirms with positive feedback -> promoted to 'verified_ok' + secrets redacted!
+        mem.record_turn("고마워 딱 좋아 api_key=sk-secret9999999999999999", "천만에요!", [], now_ts=t0 + 35)
+
+        stats = mem.store.recall_verified(action="stats")
+        assert stats["failed_excluded"] == 1, stats
+        assert stats["corrected_excluded"] == 1, stats
+        assert stats["verified_ok"] >= 2, stats
+
+        # Recall MUST return ONLY 'Vivaldi Violin Classics', NEVER 'broken_vid' or 'Wrong PC Song'!
+        rec = mem.store.recall_verified(action="recent_media", days=30, limit=10)
+        titles = [it["media_title"] for it in rec["items"]]
+        assert "Vivaldi Violin Classics" in titles, titles
+        assert "Wrong PC Song" not in titles and "broken_vid" not in titles, titles
+
+        summary = mem.build_learned_summary()
+        assert "Vivaldi Violin Classics" in summary and "Wrong PC Song" not in summary, summary
+        all_hits = mem.store.recall_verified(action="search", query="고마워", days=30)
+        assert all_hits["count"] == 1 and "sk-secret9999999999999999" not in all_hits["matches"][0]["user_text"]
+        assert "[REDACTED]" in all_hits["matches"][0]["user_text"]
+    print("PASS test_verified_success_only_learning")
+
+
 if __name__ == "__main__":
     test_fast_actions_parser()
     test_multi_router_catalog_and_config()
@@ -237,4 +281,5 @@ if __name__ == "__main__":
     test_always_on_voice_watchdog_and_ring_buffer()
     test_korean_stt_homophones_and_sticky_tv_context()
     test_workspace_memory_indexing_and_redaction()
+    test_verified_success_only_learning()
     print("ALL VELODESK TESTS PASSED")

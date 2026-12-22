@@ -233,9 +233,16 @@ class CommandRunner:
 
         if cmd == "/clear":
             self.clear_history()
-            cb.on_log("info", "대화 기억을 초기화했습니다.")
+            cb.on_log("info", "현재 대화 흐름을 초기화했습니다. (검증된 장기 기억은 유지됩니다 · 전체 삭제는 /memory clear)")
             cb.on_status("done", "새 대화 시작")
             cb.on_done(True, "새 대화를 시작했습니다.")
+            return
+
+        if cmd in ("/memory", "/mem", "/기억"):
+            ok_m, msg_m = context_memory.handle_memory_slash_command(arg)
+            cb.on_log("ai" if ok_m else "error", msg_m)
+            cb.on_status("done" if ok_m else "error", "기억 조회 완료")
+            cb.on_done(ok_m, msg_m)
             return
 
         if cmd in ("/bench", "/speed"):

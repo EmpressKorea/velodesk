@@ -783,6 +783,32 @@ def _build_tools(mode: str) -> list[dict]:
         {
             "type": "function",
             "function": {
+                "name": "recall_memory",
+                "description": (
+                    "Search the user's local VERIFIED-SUCCESS long-term conversation & media memory "
+                    "(only problem-free confirmed interactions; failed/corrected mistakes are excluded). "
+                    "Use whenever the user references earlier today, yesterday, past songs/videos, or recurring habits."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["search", "recent_media", "preferences", "stats"],
+                            "default": "search",
+                        },
+                        "query": {"type": "string"},
+                        "device": {"type": "string", "enum": ["", "tv", "pc", "remote"], "default": ""},
+                        "days": {"type": "integer", "default": 30},
+                        "limit": {"type": "integer", "default": 6},
+                    },
+                    "required": ["action"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
                 "name": "media_volume",
                 "description": "Control system volume or media playback immediately.",
                 "parameters": {
@@ -836,6 +862,8 @@ def _friendly_step_label(name: str, args: dict) -> str:
         act = str(args.get("action") or "")
         extra = str(args.get("app") or args.get("query") or (" ".join(args.get("keys") or [])[:24]) or "")
         return f"스마트 TV · {act}{(' ' + extra) if extra else ''}"
+    if name == "recall_memory":
+        return f"검증 기억 조회 · {args.get('query') or args.get('action', 'search')}"
     if name == "workspace_lookup":
         act = str(args.get("action") or "summary")
         tgt = str(args.get("project") or args.get("query") or "")
@@ -1035,6 +1063,16 @@ def _execute_tool(
         )
         return json.dumps(res, ensure_ascii=False)[:2400], None
 
+    if name == "recall_memory":
+        res = context_memory.get_memory().store.recall_verified(
+            action=str(args.get("action") or "search"),
+            query=str(args.get("query") or ""),
+            device=str(args.get("device") or ""),
+            days=int(args.get("days") or 30),
+            limit=int(args.get("limit") or 6),
+        )
+        return json.dumps(res, ensure_ascii=False)[:2800], None
+
     if name == "workspace_lookup":
         import workspace_memory
         res = workspace_memory.execute_workspace_action(
@@ -1089,6 +1127,7 @@ def _system_prompt(mode: str, desktop_ctx: str, steer_from: str = "") -> str:
             "- If the current conversation focus is **Smart TV**, keep follow-up media, YouTube, OTT, search, playback, navigation, subtitle, and volume requests on **Smart TV (`smart_tv_control`)** — NEVER randomly open PC Chrome! "
             "- If the user naturally shifts to PC (`컴퓨터에서`, `크롬에 띄워줘`, `메모장 열어줘`, `PC 유튜브 꺼줘`) or combines both devices in one sentence (`티비 끄고 컴퓨터로 틀어줘`, `방금 TV에서 본 채널 크롬에서 검색해줘`), execute each part on the right device seamlessly! "
             "- Only default YouTube playback to PC Chrome (`youtube_search(auto_play=true)`) when the user asks for PC or when the conversation is NOT currently focused on Smart TV. "
+            "- When the user refers to earlier sessions or habits (`아까 아침에 들던 거`, `어제 보던 영상`, `저번에`, `자주 듣던`), call `recall_memory` to retrieve verified past successes immediately! "
             "Use a natural Korean query + lang='ko' unless English is explicitly requested.\n"
             "4) DESKTOP SPEED: Batch steps in desktop_act or desktop_script; prefer element/name/text over pixel guessing. Never enter passwords or make payments.\n"
             "5) SMART TV & MULTI-IP REMOTE DEVICES: Use `smart_tv_control` for TVs (`티비/TV/거실/구글티비/애플티비`). "
@@ -1371,7 +1410,8 @@ def run_turbo_turn(
                 on_log("ai", final_answer)
             out_txt = final_answer or f"완료 ({elapsed:.1f}s)"
             if not prompt_override:
-                mem.record_turn(effective_user, out_txt, turn_actions)
+                any_err = any(not bool(a.get("ok", True)) for a in turn_actions)
+                mem.record_turn(effective_user, out_txt, turn_actions, had_error=any_err)
             return True, (f"__SILENT_PLAY__:{out_txt}" if silent_playback else out_txt)
 
         # Execute tool calls (in parallel if multiple independent calls!)
