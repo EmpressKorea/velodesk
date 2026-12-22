@@ -285,9 +285,11 @@ def parse_fast_intent(text: str, mode: str = "act", active_target: str = "") -> 
     if is_stop_phrase(clean):
         return {"kind": "stop_conversation", "label": "대화 종료"}
 
-    # Instant clear colored-pencil annotations on Chrome (0 ms LLM!)
+    # Instant clear colored-pencil annotations & duplicate tab cleanup on Chrome (0 ms LLM!)
     if re.search(r"^(?:(?:연필|색연필|동그라미|화면)\s*)?(?:표시|동그라미|낙서|판서|글씨)\s*(?:다\s*)?(?:지워줘|지워|없애줘|없애|치워줘|삭제해줘)$", clean, re.I):
         return {"kind": "chrome_clear_marks", "label": "화면 색연필 표시 지우기"}
+    if re.search(r"^(?:중복\s*탭|겹친\s*탭)\s*(?:정리해줘|정리|닫아줘|닫아|없애줘)$", clean, re.I):
+        return {"kind": "chrome_close_dups", "label": "중복 탭 정리"}
 
     # Never hijack Smart TV / Remote PC / explicit IPv4 requests into local PC fast_actions!
     if re.search(r"(?:티비|티브이|티뷔|텔레비전|거실|안방|구글\s*티비|애플\s*티비|스마트\s*티비|리모컨|\btv\b|google\s*tv|apple\s*tv|(?:키비|삐삐|기비|티피|띠비|다비|디비|팁이)\s*(?:에서|에|로|가|는)?\s*(?:유튜브|유투브|넷플릭스|넷플|디즈니|티빙|쿠팡|소리|볼륨|꺼|켜|틀어|바꿔|앞으로|뒤로|이전|홈)|원격|서브\s*컴|다른\s*(?:컴|피씨|기기|ip)|홈\s*어시스턴트|\b\d{1,3}(?:\.\d{1,3}){3}\b)", clean, re.I):
@@ -365,16 +367,21 @@ def parse_fast_intent(text: str, mode: str = "act", active_target: str = "") -> 
         return {"kind": "timer_cancel", "query": "", "label": "타이머 취소"}
     if re.search(r"^(?:타이머|남은\s*시간)(?:\s*(?:알려줘|확인|목록|보여줘))?$", clean, re.I):
         return {"kind": "timer_list", "label": "타이머 확인"}
-    m_tm = re.match(r"^(.+?)\s*(?:뒤에|후에)?\s*(?:(.+?)\s*)?(?:타이머(?:\s*(?:맞춰|설정|켜|시작))?|알려)(?:해줘|줘|주세요)?$", clean, re.I)
-    if m_tm and re.search(r"\d+\s*(?:시간|시|분|초|h|m|s)", m_tm.group(1), re.I) and ("타이머" in clean or "뒤에" in clean or "후에" in clean):
+    m_tm = re.match(
+        r"^((?:\d+\s*(?:시간|시|분|초|hours?|hrs?|mins?|minutes?|secs?|seconds?|[hms])\s*(?:반\s*)?)+)"
+        r"(?:(?:뒤에|후에)\s*)?(.*?)\s*(?:타이머(?:\s*(?:맞춰|설정|켜|시작))?|알려)(?:해줘|줘|주세요)?$",
+        clean,
+        re.I,
+    )
+    if m_tm and ("타이머" in clean or "뒤에" in clean or "후에" in clean):
         import pc_utilities
         secs = pc_utilities.parse_korean_duration(m_tm.group(1))
         if secs:
-            lbl = re.sub(r"^(?:뒤에|후에)\s*", "", (m_tm.group(2) or "").strip())
+            lbl = (m_tm.group(2) or "").strip()
             return {"kind": "timer_set", "seconds": secs, "note": lbl, "label": f"타이머 · {pc_utilities.format_duration_ko(secs)}"}
 
     # Instant Downloads / Recent Files / User Folders
-    if re.search(r"^(?:방금|최근|마지막|제일\s*최근)\s*(?:다운(?:로드)?|받(?:은|아둔))\s*(?:파일|거|것)\s*(?:열어줘|열어|실행해줘|실행)$", clean, re.I):
+    if re.search(r"^(?:방금|최근|마지막|제일\s*최근)\s*(?:다운(?:로드)?(?:\s*(?:받은|받아둔|한))?|받은|받아둔)\s*(?:파일|거|것)?\s*(?:열어줘|열어|실행해줘|실행)$", clean, re.I):
         return {"kind": "open_latest_download", "label": "최근 다운로드 열기"}
     m_fld = re.match(r"^(다운로드|내\s*문서|문서|사진|동영상|바탕화면\s*폴더|downloads|documents|pictures|videos)\s*(?:폴더)?\s*(?:열어줘|열어|보여줘)$", clean, re.I)
     if m_fld:
