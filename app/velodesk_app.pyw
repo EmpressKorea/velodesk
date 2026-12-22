@@ -751,8 +751,8 @@ class VeloDeskDesk(QtWidgets.QWidget):
             return False
         if time.monotonic() - self._panel_opened_at < 0.28:
             return False
-        # Do not auto-close while VeloDesk is actively driving SendInput or recording voice
-        if self.runner.is_running or self._recording:
+        # Do not auto-close while VeloDesk is actively driving SendInput, recording voice, or speaking
+        if self.runner.is_running or self._recording or self.speaker.is_speaking:
             return False
         return True
 
@@ -760,13 +760,13 @@ class VeloDeskDesk(QtWidgets.QWidget):
         if event.type() == QtCore.QEvent.Type.WindowDeactivate:
             if self._slash_open:
                 self._hide_slash_menu()
-            if self._can_auto_close_panel():
+            if self._can_auto_close_panel() and not self._live_conv:
                 # Slight defer lets child popup menus register as activePopupWidget first
                 QtCore.QTimer.singleShot(35, self._maybe_close_on_deactivate)
         return super().event(event)
 
     def _maybe_close_on_deactivate(self) -> None:
-        if not self.isActiveWindow() and self._can_auto_close_panel():
+        if not self.isActiveWindow() and self._can_auto_close_panel() and not self._live_conv:
             self._set_panel_open(False)
 
     def _check_outside_click(self) -> None:
@@ -1913,7 +1913,7 @@ class VeloDeskDesk(QtWidgets.QWidget):
                 QtCore.QTimer.singleShot(350, self._on_relisten_requested)
 
     def _on_relisten_requested(self) -> None:
-        if self._live_conv and self.isVisible() and self._panel_open and not self._recording and not self.runner.is_running:
+        if self._live_conv and self.isVisible() and not self._recording and not self.runner.is_running:
             QtCore.QTimer.singleShot(220, self._start_voice)
 
     def _dismiss_window(self) -> None:
@@ -1945,6 +1945,10 @@ class VeloDeskDesk(QtWidgets.QWidget):
         if self._recording:
             self._stop_voice(run_transcribe=True)
         else:
+            if not self._live_conv:
+                self._set_live_conv(True)
+            if not self._panel_open:
+                self._open_panel(tab=0)
             self._start_voice()
 
     def _start_voice(self) -> None:
