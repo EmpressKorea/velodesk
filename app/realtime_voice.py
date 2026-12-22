@@ -1,4 +1,4 @@
-"""Skydive-grade low-latency streaming voice recognition for VeloDesk.
+"""Skydive-grade low-latency streaming voice recognition for OpenSky Desk.
 
 Architecture (mirrors OpenAI Skydive / Realtime voice pipeline):
   1. Primary: OpenAI GA Realtime Transcription WebSocket
@@ -37,8 +37,8 @@ def load_openai_api_key() -> Optional[str]:
     if env_key:
         return env_key
     for path in (
-        
-        Path.home() / ".config" / "velodesk" / "openai-api-key.txt",
+        Path.home() / ".codex-api" / "auth.json",
+        Path.home() / ".config" / "ek" / "openai-api-key.txt",
     ):
         if not path.exists():
             continue
@@ -92,7 +92,7 @@ def warmup_local_whisper_async(model_size: str = "tiny") -> None:
         except Exception:
             pass
 
-    threading.Thread(target=_run, name="velodesk-stt-warmup", daemon=True).start()
+    threading.Thread(target=_run, name="opensky-stt-warmup", daemon=True).start()
 
 
 def _resample_pcm16(pcm_bytes: bytes, src_rate: int, dst_rate: int) -> np.ndarray:
@@ -115,12 +115,18 @@ def transcribe_pcm_local(
     """Fast in-RAM local faster-whisper decode (~180-250 ms, zero temp files)."""
     if not pcm_bytes or len(pcm_bytes) < 1600:
         return ""
-    audio = _resample_pcm16(pcm_bytes, sample_rate, LOCAL_SAMPLE_RATE)
+    audio = _resample_pcm_local(pcm_bytes, sample_rate) if False else _resample_pcm16(pcm_bytes, sample_rate, LOCAL_SAMPLE_RATE)
     # Trim leading/trailing near-silence cheaply in numpy instead of heavy ONNX Silero VAD
     amp = np.abs(audio)
     peak = float(amp.max()) if amp.size else 0.0
-    if peak < 0.008:
+    if peak < 0.002:
         return ""
+    # Auto-gain normalize quiet desk-distance speech so faster-whisper hears it clearly
+    if peak < 0.55:
+        gain = min(14.0, 0.72 / peak)
+        audio = np.clip(audio * gain, -1.0, 1.0).astype(np.float32)
+        amp = np.abs(audio)
+        peak = float(amp.max())
     nz = np.where(amp > max(0.008, peak * 0.08))[0]
     if nz.size:
         pad = int(0.15 * LOCAL_SAMPLE_RATE)
@@ -201,7 +207,7 @@ class RealtimeVoiceSession:
         self._partial_buf = ""
         self._all_pcm = []
         self._thread = threading.Thread(
-            target=self._run_thread, args=(key,), name="velodesk-realtime-stt", daemon=True
+            target=self._run_thread, args=(key,), name="opensky-realtime-stt", daemon=True
         )
         self._thread.start()
         return True

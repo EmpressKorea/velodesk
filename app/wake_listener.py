@@ -99,15 +99,26 @@ class WakeWordListener:
         self._mic: Optional[win_native.MicRecorder] = None
         self._thread: Optional[threading.Thread] = None
 
-        # Energy-gated burst state
+        # Energy-gated burst state with adaptive noise-floor tracking
+        self._noise_floor = 0.0012
         self._pre_chunks: list[bytes] = []
         self._burst_chunks: list[bytes] = []
         self._in_speech = False
         self._speech_started_at = 0.0
         self._silence_since = 0.0
+        self._burst_peak_rms = 0.0
         self._last_trigger_at = 0.0
         self._pending_pcm: Optional[bytes] = None
         self._decode_ev = threading.Event()
+        self._log_path = win_native.data_dir() / "wake-listener.log"
+
+    def _log(self, msg: str) -> None:
+        try:
+            ts = time.strftime("%H:%M:%S")
+            with self._log_path.open("a", encoding="utf-8") as f:
+                f.write(f"[{ts}] {msg}\n")
+        except Exception:
+            pass
 
     @property
     def is_running(self) -> bool:
@@ -161,6 +172,9 @@ class WakeWordListener:
         )
         if mic.start():
             self._mic = mic
+            self._log("MIC_OPENED (listening for '헤이 벨로' / 'Hey Vello')")
+        else:
+            self._log(f"MIC_OPEN_FAILED: {mic.error}")
 
     def _close_mic_locked(self) -> None:
         m = self._mic
@@ -185,36 +199,46 @@ class WakeWordListener:
         now = time.monotonic()
 
         # Respect cooldown right after a wake trigger
-        if now - self._last_trigger_at < 2.2:
+        if now - self._last_trigger_at < 2.0:
             return
 
+        # Adaptive speech onset threshold: works reliably from 40cm-1.5m desk distance!
+        start_thr = max(0.0042, min(0.025, self._noise_floor * 3.8))
+        keep_thr = max(0.0026, min(0.015, self._noise_floor * 2.2))
+
         if not self._in_speech:
+            # Smoothly track ambient room noise floor while quiet
+            if rms < start_thr:
+                self._noise_floor = 0.96 * self._noise_floor + 0.04 * max(0.0002, rms)
             self._pre_chunks.append(chunk)
-            if len(self._pre_chunks) > 5:  # ~250ms pre-roll so "헤이" is never clipped
+            if len(self._pre_chunks) > 7:  # ~350ms pre-roll so "헤이" is NEVER clipped
                 self._pre_chunks.pop(0)
-            if rms >= 0.022:
+            if rms >= start_thr:
                 self._in_speech = True
                 self._speech_started_at = now
                 self._silence_since = 0.0
+                self._burst_peak_rms = rms
                 self._burst_chunks = list(self._pre_chunks)
                 self._pre_chunks.clear()
         else:
             self._burst_chunks.append(chunk)
+            if rms > self._burst_peak_rms:
+                self._burst_peak_rms = rms
             dur = now - self._speech_started_at
-            if rms >= 0.016:
+            if rms >= keep_thr:
                 self._silence_since = 0.0
             else:
                 if self._silence_since <= 0.0:
                     self._silence_since = now
             sil_dur = (now - self._silence_since) if self._silence_since > 0.0 else 0.0
 
-            # Flush burst when speaker pauses (~0.45s silence) or clip reaches 2.8s
-            if (dur >= 0.45 and sil_dur >= 0.45) or dur >= 2.8:
+            # Flush burst when speaker pauses (~0.38s silence) or clip reaches 2.6s
+            if (dur >= 0.35 and sil_dur >= 0.38) or dur >= 2.6:
                 pcm = b"".join(self._burst_chunks)
                 self._burst_chunks.clear()
                 self._in_speech = False
                 self._silence_since = 0.0
-                if len(pcm) >= int(_SAMPLE_RATE * 2 * 0.38):
+                if len(pcm) >= int(_SAMPLE_RATE * 2 * 0.35):
                     with self._lock:
                         self._pending_pcm = pcm
                     self._decode_ev.set()
@@ -244,8 +268,10 @@ class WakeWordListener:
             if not text or self._paused or self._is_busy():
                 continue
             trailing = speech_filter.extract_wake_command(text)
+            self._log(f"HEARD({self._burst_peak_rms:.4f}): {text!r} -> wake={trailing!r}")
             if trailing is not None:
                 self._last_trigger_at = time.monotonic()
+                self._log(f"WAKE_TRIGGERED! cmd={trailing!r}")
                 # Release mic immediately before handing control to active voice conversation!
                 self.pause()
                 try:
