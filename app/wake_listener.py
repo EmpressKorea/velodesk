@@ -108,12 +108,18 @@ class WakeWordListener:
         self._silence_since = 0.0
         self._burst_peak_rms = 0.0
         self._last_trigger_at = 0.0
+        self._mic_opened_at = 0.0
+        self._last_chunk_at = 0.0
+        self._last_open_attempt_at = 0.0
         self._pending_pcm: Optional[bytes] = None
         self._decode_ev = threading.Event()
         self._log_path = win_native.data_dir() / "wake-listener.log"
 
     def _log(self, msg: str) -> None:
         try:
+            if self._log_path.exists() and self._log_path.stat().st_size > 512 * 1024:
+                lines = self._log_path.read_text(encoding="utf-8", errors="ignore").splitlines()[-200:]
+                self._log_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
             ts = time.strftime("%H:%M:%S")
             with self._log_path.open("a", encoding="utf-8") as f:
                 f.write(f"[{ts}] {msg}\n")
@@ -122,7 +128,7 @@ class WakeWordListener:
 
     @property
     def is_running(self) -> bool:
-        return self._enabled and not self._stop_ev.is_set()
+        return self._enabled and not self._stop_ev.is_set() and bool(self._thread and self._thread.is_alive())
 
     def start(self) -> None:
         with self._lock:
@@ -166,12 +172,20 @@ class WakeWordListener:
     def _open_mic_locked(self) -> None:
         if self._mic is not None or self._paused or not self._enabled:
             return
+        now = time.monotonic()
+        if (now - self._last_open_attempt_at) < 2.0:
+            return
+        self._last_open_attempt_at = now
         mic = win_native.MicRecorder(
             sample_rate=_SAMPLE_RATE,
             on_chunk=self._on_pcm_chunk,
+            keep_chunks=False,
+            stall_timeout_s=6.0,
         )
         if mic.start():
             self._mic = mic
+            self._mic_opened_at = now
+            self._last_chunk_at = now
             self._log("MIC_OPENED (listening for '헤이 벨로' / 'Hey Vello')")
         else:
             self._log(f"MIC_OPEN_FAILED: {mic.error}")
@@ -192,11 +206,12 @@ class WakeWordListener:
             return
         if not chunk:
             return
+        now = time.monotonic()
+        self._last_chunk_at = now
         arr = np.frombuffer(chunk, dtype=np.int16)
         if arr.size == 0:
             return
         rms = float(np.sqrt(np.mean(arr.astype(np.float32) ** 2))) / 32768.0
-        now = time.monotonic()
 
         # Respect cooldown right after a wake trigger
         if now - self._last_trigger_at < 2.0:
@@ -249,9 +264,25 @@ class WakeWordListener:
             self._decode_ev.clear()
             if self._stop_ev.is_set():
                 break
+            now = time.monotonic()
             with self._lock:
-                if self._enabled and not self._paused and self._mic is None and not self._is_busy():
-                    self._open_mic_locked()
+                if self._enabled and not self._paused and not self._is_busy():
+                    if self._mic is not None:
+                        stalled = self._mic.is_stalled(6.0) or (
+                            self._last_chunk_at > 0.0 and (now - self._last_chunk_at) > 7.5
+                        )
+                        if stalled:
+                            reason = self._mic.error or f"no PCM chunks for {now - self._last_chunk_at:.1f}s"
+                            self._log(f"MIC_WATCHDOG_REOPEN: {reason}")
+                            self._in_speech = False
+                            self._burst_chunks.clear()
+                            self._pre_chunks.clear()
+                            self._close_mic_locked()
+                    if self._mic is None:
+                        self._open_mic_locked()
+                    elif self._in_speech and (now - self._speech_started_at) > 5.0:
+                        self._in_speech = False
+                        self._burst_chunks.clear()
                 pcm = self._pending_pcm
                 self._pending_pcm = None
             if not pcm or self._paused or self._is_busy():
@@ -263,7 +294,8 @@ class WakeWordListener:
                     model_size=self._model_size,
                     initial_prompt=_INITIAL_PROMPT,
                 )
-            except Exception:
+            except Exception as e:
+                self._log(f"STT_ERROR: {e}")
                 continue
             if not text or self._paused or self._is_busy():
                 continue

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections import deque
 import json
 import os
 import threading
@@ -176,24 +177,35 @@ class RealtimeVoiceSession:
         on_status: Optional[Callable[[str], None]] = None,
         language: str = "ko",
         fallback_model: str = "tiny",
+        idle_timeout_s: float = 90.0,
     ):
         self._on_partial = on_partial
         self._on_final = on_final
         self._on_status = on_status
         self._language = language
         self._fallback_model = fallback_model
+        self._idle_timeout_s = max(15.0, float(idle_timeout_s))
 
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._queue: Optional[asyncio.Queue] = None
         self._thread: Optional[threading.Thread] = None
-        self._all_pcm: list[bytes] = []
+        # Bounded ring buffer (max 18s @ 24 kHz PCM16 ~= 864 KB) so long idle sessions NEVER leak RAM
+        # or lock CPU for 20+ minutes decoding hours of silence on disconnect!
+        self._all_pcm: deque[bytes] = deque()
+        self._pcm_bytes = 0
+        self._max_pcm_bytes = REALTIME_SAMPLE_RATE * 2 * 18
         self._lock = threading.Lock()
         self._closed = False
         self._final_emitted = False
         self._committed = False
         self._connected = False
         self._speech_started = False
+        self._started_at = 0.0
         self._partial_buf = ""
+
+    @property
+    def is_alive(self) -> bool:
+        return bool(self._thread is not None and self._thread.is_alive() and not self._closed)
 
     def start(self) -> bool:
         key = load_openai_api_key()
@@ -204,8 +216,10 @@ class RealtimeVoiceSession:
         self._committed = False
         self._connected = False
         self._speech_started = False
+        self._started_at = time.monotonic()
         self._partial_buf = ""
-        self._all_pcm = []
+        self._all_pcm = deque()
+        self._pcm_bytes = 0
         self._thread = threading.Thread(
             target=self._run_thread, args=(key,), name="opensky-realtime-stt", daemon=True
         )
@@ -217,6 +231,9 @@ class RealtimeVoiceSession:
             return
         with self._lock:
             self._all_pcm.append(chunk)
+            self._pcm_bytes += len(chunk)
+            while self._pcm_bytes > self._max_pcm_bytes and len(self._all_pcm) > 1:
+                self._pcm_bytes -= len(self._all_pcm.popleft())
         if self._loop and self._queue and not self._loop.is_closed():
             try:
                 self._loop.call_soon_threadsafe(self._queue.put_nowait, ("audio", chunk))
@@ -257,8 +274,14 @@ class RealtimeVoiceSession:
     def _fallback_local_decode(self) -> None:
         if self._final_emitted:
             return
+        if self._connected and not self._speech_started and not self._committed:
+            self._emit_final_once("", "idle_disconnect")
+            return
         with self._lock:
             pcm = b"".join(self._all_pcm)
+        if not pcm:
+            self._emit_final_once("", "")
+            return
         if self._on_status:
             try:
                 self._on_status("로컬 고속 인식 중...")
@@ -371,12 +394,18 @@ class RealtimeVoiceSession:
 
                 async def receiver() -> None:
                     commit_deadline: Optional[float] = None
+                    last_activity = time.monotonic()
                     while not self._closed:
                         timeout = 0.4
+                        now = time.monotonic()
                         if self._committed and commit_deadline is None:
-                            commit_deadline = time.monotonic() + 4.0
-                        if commit_deadline is not None and time.monotonic() > commit_deadline:
+                            commit_deadline = now + 4.0
+                        if commit_deadline is not None and now > commit_deadline:
                             break
+                        if not self._speech_started and not self._committed and (now - last_activity) >= self._idle_timeout_s:
+                            stop_sender.set()
+                            self._emit_final_once("", "idle_timeout")
+                            return
                         try:
                             raw = await asyncio.wait_for(ws.recv(), timeout=timeout)
                         except asyncio.TimeoutError:
@@ -385,6 +414,7 @@ class RealtimeVoiceSession:
                         etype = ev.get("type", "")
                         if etype == "input_audio_buffer.speech_started":
                             self._speech_started = True
+                            last_activity = time.monotonic()
                             if self._on_status:
                                 self._on_status("Skydive 실시간 인식 중 · 말씀하세요")
                         elif etype == "input_audio_buffer.speech_stopped":

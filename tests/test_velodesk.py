@@ -115,6 +115,29 @@ def test_remote_devices_and_auth() -> None:
     print("PASS test_remote_devices_and_auth")
 
 
+def test_always_on_voice_watchdog_and_ring_buffer() -> None:
+    import realtime_voice as rv
+    import speech_filter as sf
+
+    # Wake phrases must match both Korean spellings and English
+    for phrase in ("헤이 벨로", "헤이 밸로", "헤이 밸로 오늘 날씨 알려줘", "Hey Velo", "Hey Vello"):
+        assert sf.extract_wake_command(phrase) is not None, f"Failed wake phrase: {phrase}"
+
+    # RealtimeVoiceSession must cap rolling PCM buffer at 18s (864 KB) and skip CPU Whisper on idle disconnect
+    emitted: list[tuple[str, str]] = []
+    rt = rv.RealtimeVoiceSession(on_partial=lambda _s: None, on_final=lambda t, e: emitted.append((t, e)))
+    chunk = b"\x00\x00" * 1200  # 50 ms @ 24 kHz PCM16
+    for _ in range(1200):  # 60 seconds worth of audio
+        rt.feed_pcm(chunk)
+    assert rt._pcm_bytes <= rt._max_pcm_bytes, (rt._pcm_bytes, rt._max_pcm_bytes)
+    rt._connected = True
+    rt._speech_started = False
+    rt._committed = False
+    rt._fallback_local_decode()
+    assert emitted == [("", "idle_disconnect")], emitted
+    print("PASS test_always_on_voice_watchdog_and_ring_buffer")
+
+
 if __name__ == "__main__":
     test_fast_actions_parser()
     test_multi_router_catalog_and_config()
@@ -122,4 +145,5 @@ if __name__ == "__main__":
     test_tv_control_parser()
     test_speech_filter_and_wake_word()
     test_remote_devices_and_auth()
+    test_always_on_voice_watchdog_and_ring_buffer()
     print("ALL VELODESK TESTS PASSED")

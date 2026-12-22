@@ -272,32 +272,61 @@ def mic_available() -> bool:
 
 
 class MicRecorder:
-    """Captures 16 kHz 16-bit mono PCM audio via Win32 winmm with live RMS amplitude callback."""
+    """Captures 16 kHz/24 kHz 16-bit mono PCM audio via Win32 winmm with live RMS amplitude callback.
+
+    When keep_chunks=False (streaming / always-on wake listener), raw PCM is NOT accumulated in RAM,
+    preventing multi-hour memory growth. Includes a stall watchdog so audio driver resets/sleep-wake
+    exit cleanly and trigger immediate caller reconnect.
+    """
 
     def __init__(
         self,
         sample_rate: int = 16000,
         on_level: Optional[Callable[[float], None]] = None,
         on_chunk: Optional[Callable[[bytes], None]] = None,
+        keep_chunks: bool = True,
+        max_keep_seconds: float = 120.0,
+        stall_timeout_s: float = 6.0,
     ):
         self.sample_rate = sample_rate
         self.on_level = on_level
         self.on_chunk = on_chunk
+        self.keep_chunks = bool(keep_chunks)
+        self._max_keep_bytes = max(0, int(sample_rate * 2 * max(5.0, float(max_keep_seconds))))
+        self._kept_bytes = 0
+        self._stall_timeout_s = max(2.0, float(stall_timeout_s))
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._chunks: list[bytes] = []
         self._error: Optional[str] = None
+        self._started_at = 0.0
+        self._last_chunk_at = 0.0
 
     @property
     def error(self) -> Optional[str]:
         return self._error
+
+    @property
+    def is_alive(self) -> bool:
+        return bool(self._thread is not None and self._thread.is_alive() and not self._stop.is_set())
+
+    def is_stalled(self, max_idle_s: Optional[float] = None) -> bool:
+        if not self.is_alive:
+            return True
+        limit = self._stall_timeout_s if max_idle_s is None else max(1.0, float(max_idle_s))
+        ref = self._last_chunk_at if self._last_chunk_at > 0.0 else self._started_at
+        return ref > 0.0 and (time.monotonic() - ref) > limit
 
     def start(self) -> bool:
         if not mic_available():
             self._error = "연결된 마이크를 찾을 수 없습니다."
             return False
         self._chunks = []
+        self._kept_bytes = 0
         self._error = None
+        now = time.monotonic()
+        self._started_at = now
+        self._last_chunk_at = now
         self._stop.clear()
         self._thread = threading.Thread(target=self._record_loop, daemon=True)
         self._thread.start()
@@ -309,6 +338,8 @@ class MicRecorder:
             self._thread.join(timeout=2.5)
             self._thread = None
         pcm = b"".join(self._chunks)
+        self._chunks = []
+        self._kept_bytes = 0
         if not pcm:
             return b""
         buf = io.BytesIO()
@@ -340,6 +371,7 @@ class MicRecorder:
         num_bufs = 6
         raw_bufs = [ctypes.create_string_buffer(buf_bytes) for _ in range(num_bufs)]
         hdrs = [WAVEHDR() for _ in range(num_bufs)]
+        self._last_chunk_at = time.monotonic()
 
         try:
             for i in range(num_bufs):
@@ -348,16 +380,25 @@ class MicRecorder:
                 winmm.waveInPrepareHeader(hwi, ctypes.byref(hdrs[i]), ctypes.sizeof(WAVEHDR))
                 winmm.waveInAddBuffer(hwi, ctypes.byref(hdrs[i]), ctypes.sizeof(WAVEHDR))
 
-            winmm.waveInStart(hwi)
+            start_rc = winmm.waveInStart(hwi)
+            if start_rc != 0:
+                self._error = f"마이크 시작 실패 (winmm code {start_rc})"
+                return
             while not self._stop.is_set():
                 any_done = False
                 for i in range(num_bufs):
                     if hdrs[i].dwFlags & WHDR_DONE:
                         any_done = True
+                        self._last_chunk_at = time.monotonic()
                         n = hdrs[i].dwBytesRecorded
                         if n > 0:
                             chunk = raw_bufs[i].raw[:n]
-                            self._chunks.append(chunk)
+                            if self.keep_chunks:
+                                self._chunks.append(chunk)
+                                self._kept_bytes += len(chunk)
+                                while self._kept_bytes > self._max_keep_bytes and len(self._chunks) > 1:
+                                    dropped = self._chunks.pop(0)
+                                    self._kept_bytes -= len(dropped)
                             if self.on_chunk:
                                 try:
                                     self.on_chunk(chunk)
@@ -370,11 +411,26 @@ class MicRecorder:
                                 self.on_level(level)
                         hdrs[i].dwBytesRecorded = 0
                         hdrs[i].dwFlags &= ~WHDR_DONE
-                        winmm.waveInAddBuffer(hwi, ctypes.byref(hdrs[i]), ctypes.sizeof(WAVEHDR))
+                        add_rc = winmm.waveInAddBuffer(hwi, ctypes.byref(hdrs[i]), ctypes.sizeof(WAVEHDR))
+                        if add_rc != 0:
+                            self._error = f"마이크 버퍼 재등록 실패 (winmm code {add_rc})"
+                            return
                 if not any_done:
+                    if (time.monotonic() - self._last_chunk_at) > self._stall_timeout_s:
+                        self._error = f"마이크 스트림 {self._stall_timeout_s:.0f}초 무응답 (오디오 장치 리셋/슬립 감지)"
+                        return
                     time.sleep(0.015)
         finally:
-            winmm.waveInReset(hwi)
+            try:
+                winmm.waveInReset(hwi)
+            except Exception:
+                pass
             for i in range(num_bufs):
-                winmm.waveInUnprepareHeader(hwi, ctypes.byref(hdrs[i]), ctypes.sizeof(WAVEHDR))
-            winmm.waveInClose(hwi)
+                try:
+                    winmm.waveInUnprepareHeader(hwi, ctypes.byref(hdrs[i]), ctypes.sizeof(WAVEHDR))
+                except Exception:
+                    pass
+            try:
+                winmm.waveInClose(hwi)
+            except Exception:
+                pass
