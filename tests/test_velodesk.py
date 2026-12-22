@@ -543,13 +543,13 @@ def test_chrome_cart_guard_error_pages_and_context_sync() -> None:
         finally:
             cm._CONTEXT_FILE = orig_ctx_file
 
-    # 5. Halfclub & arbitrary site search NEVER silently hijacks to Coupang; in-page search works!
+    # 5. Halfclub & arbitrary site search NEVER silently hijacks to Coupang; direct path URL + in-page search work!
     m1, t1, q1 = owner_chrome._resolve_search_target("halfclub", "남성 패딩 105", current_url="https://www.coupang.com/")
-    assert m1 == "open_then_type" and "halfclub.com" in t1 and q1 == "남성 패딩 105", (m1, t1, q1)
+    assert m1 == "url" and t1 == "https://www.halfclub.com/search/%EB%82%A8%EC%84%B1%20%ED%8C%A8%EB%94%A9%20105" and q1 == "남성 패딩 105", (m1, t1, q1)
     m2, t2, q2 = owner_chrome._resolve_search_target("", "site:halfclub.com 남성 패딩 XL", current_url="https://www.halfclub.com/home")
-    assert m2 == "in_page" and "halfclub.com" in t2 and "site:" not in q2, (m2, t2, q2)
-    m3, t3, q3 = owner_chrome._resolve_search_target("", "남성 패딩 105", current_url="https://www.halfclub.com/home")
-    assert m3 == "in_page" and "halfclub.com" in t3, (m3, t3, q3)
+    assert m2 == "url" and "halfclub.com/search/" in t2 and "site:" not in q2, (m2, t2, q2)
+    m3, t3, q3 = owner_chrome._resolve_search_target("", "남성 패딩 105", current_url="https://www.unknownshop.co.kr/home")
+    assert m3 == "in_page" and "unknownshop.co.kr" in t3, (m3, t3, q3)
     m4, t4, _ = owner_chrome._resolve_search_target("unknown_mall_xyz", "패딩", current_url="https://www.coupang.com/")
     assert m4 == "error" and "쿠팡" in t4, (m4, t4)
 
@@ -557,6 +557,20 @@ def test_chrome_cart_guard_error_pages_and_context_sync() -> None:
     assert ve._check_unverified_reply("[Executed: PC Chrome snapshot]\n네 보고 있어요.", [], 0, 0, 0) is not None
     assert ve._check_unverified_reply("알겠습니다. 앞으로는 하프클럽 사이트를 직접 열어서 보여드릴게요.", [], 0, 0, 0) is not None
     assert ve._check_unverified_reply("지금은 좁혀보는 중입니다.", [{"tool": "chrome_control", "ok": True}], 1, 1, 0) is not None
+    assert ve._check_unverified_reply(
+        "하프클럽 안에서 바로 찾고 있는데, 지금은 기획전 페이지예요. 제가 바로 하프클럽 내부에서 남성 패딩 105 검색 결과 화면으로 다시 들어가서, 입기 좋은 것부터 골라 보여드릴게요.",
+        [{"tool": "chrome_control", "ok": True}],
+        3,
+        4,
+        0,
+    ) is not None
+    assert ve._check_unverified_reply(
+        "하프클럽에서 105 사이즈 겨울 패딩 3개를 표시해드렸어요. 원하시면 다른 브랜드도 골라 보여드릴게요.",
+        [{"tool": "chrome_control", "ok": True}],
+        2,
+        2,
+        0,
+    ) is None
     assert ve._normalize_voice_stt("아프클럽에서 패딩 찾아줘") == "하프클럽에서 패딩 찾아줘"
     assert ve._normalize_voice_stt("앞으로 클럽 사이트를 열고 찾아") == "하프클럽 사이트를 열고 찾아"
     assert ve._normalize_voice_stt("카포클럽 안에서예") == "하프클럽 안에서예"

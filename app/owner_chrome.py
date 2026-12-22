@@ -598,7 +598,19 @@ _SNAPSHOT_JS = r"""(() => {
         }
     }
 
-    // 3. E-commerce product listings (Coupang / Naver Shopping / Danawa / Amazon / Gmarket / 11st / Musinsa)
+    // 3. E-commerce product listings (Coupang / Naver Shopping / Danawa / Amazon / Gmarket / 11st / Musinsa / Halfclub / SPA malls)
+    const extractPrice = (txt) => {
+        const cleaned = txt
+            .replace(/최대\s*[\d,]+\s*원\s*적립/g, '')
+            .replace(/배송비?\s*[\d,]+\s*원/g, '')
+            .replace(/[\d,]+\s*원\s*(?:매장직배송|일반배송|조건부|택배)/g, '');
+        const explicit = cleaned.match(/(?:판매가격|할인가|최종혜택가|쿠폰적용가)\s*([\d,]{3,9})\s*원/);
+        if (explicit) return explicit[1] + '원';
+        const matches = [...cleaned.matchAll(/([\d,]{3,9})\s*원/g)].map(m => m[1]);
+        const major = matches.filter(p => parseInt(p.replace(/,/g, ''), 10) >= 5000);
+        if (major.length) return major[major.length - 1] + '원';
+        return matches.length ? (matches[matches.length - 1] + '원') : '';
+    };
     const products = [];
     const prodLinks = [...document.querySelectorAll(
         'a[href*="/vp/products/"], a[href*="/products/"], a[href*="/dp/"], a[href*="pcode="], a[href*="goodscode="], a[href*="nvMid="], a[class*="product"], a[class*="Product"], li.search-product a, .prod_main_info a.click_log_product_standard_title_'
@@ -615,16 +627,49 @@ _SNAPSHOT_JS = r"""(() => {
         seenHref.add(href);
         const added = addEl(a, 'product', txt.slice(0, 140), { href: href.slice(0, 90) });
         if (added) {
-            const prices = [...txt.replace(/최대\s*[\d,]+\s*원\s*적립/g, '').matchAll(/([\d,]{4,9})\s*원/g)].map(m => m[0]);
             const isAd = /광고/.test(txt);
             const isRocket = /로켓/.test(txt);
             products.push({
                 ref: added.ref,
                 text: txt.slice(0, 95),
-                price: prices.length ? prices[prices.length - 1] : '',
+                price: extractPrice(txt),
                 rocket: isRocket,
                 ad: isAd,
             });
+        }
+    }
+    // 3b. Vue/React SPA product cards without <a> tags (e.g. Halfclub div.product, card-click handlers)
+    if (products.length < 4) {
+        const cardSel = 'div.product, [class*="product-card"], [class*="product_card"], [class*="ProductCard"], [class*="goods-item"], [class*="item-card"], [class*="GoodsItem"], li[class*="product"]';
+        const cardEls = [...document.querySelectorAll(cardSel)];
+        const seenCards = new Set();
+        for (const el of cardEls) {
+            if (products.length >= 16) break;
+            if (!isVis(el) || seenEl.has(el)) continue;
+            // Skip outer wrapper if it contains a nested matching card
+            if (el.querySelector(cardSel)) continue;
+            let insideSeen = false;
+            for (const sc of seenCards) {
+                if (sc.contains(el) || el.contains(sc)) { insideSeen = true; break; }
+            }
+            if (insideSeen) continue;
+            const r = el.getBoundingClientRect();
+            if (r.width < 130 || r.width > 540 || r.height < 150 || r.height > 760) continue;
+            const txt = clean(el.innerText || '');
+            if (txt.length < 12 || txt.length > 450) continue;
+            const pr = extractPrice(txt);
+            if (!pr && !/\$[\d,.]+/.test(txt)) continue;
+            seenCards.add(el);
+            const added = addEl(el, 'product', txt.slice(0, 140));
+            if (added) {
+                products.push({
+                    ref: added.ref,
+                    text: txt.slice(0, 95),
+                    price: pr,
+                    rocket: /로켓/.test(txt),
+                    ad: /광고/.test(txt),
+                });
+            }
         }
     }
 
@@ -817,6 +862,9 @@ _SEARCH_SITE_URLS: dict[str, str] = {
     "오늘의집": "https://ohou.se/search/index?query={q}",
     "boribori": "https://www.boribori.co.kr/search?keyword={q}",
     "보리보리": "https://www.boribori.co.kr/search?keyword={q}",
+    "halfclub": "https://www.halfclub.com/search/{q_path}",
+    "하프클럽": "https://www.halfclub.com/search/{q_path}",
+    "하프": "https://www.halfclub.com/search/{q_path}",
     "kream": "https://kream.co.kr/search?keyword={q}",
     "크림": "https://kream.co.kr/search?keyword={q}",
     "zigzag": "https://zigzag.kr/search?keyword={q}",
@@ -830,11 +878,13 @@ _SEARCH_SITE_URLS: dict[str, str] = {
 }
 
 
-_SITE_HOMEPAGES: dict[str, str] = {
-    "halfclub": "https://www.halfclub.com/home",
-    "하프클럽": "https://www.halfclub.com/home",
-    "하프": "https://www.halfclub.com/home",
-}
+_SITE_HOMEPAGES: dict[str, str] = {}
+
+
+def _format_search_url(tmpl: str, q: str) -> str:
+    if "{q_path}" in tmpl:
+        return tmpl.format(q_path=urllib.parse.quote(q, safe=""))
+    return tmpl.format(q=urllib.parse.quote_plus(q))
 
 
 def _resolve_search_target(site: str, query: str, current_url: str = "") -> tuple[str, str, str]:
@@ -872,11 +922,11 @@ def _resolve_search_target(site: str, query: str, current_url: str = "") -> tupl
         if is_real_page:
             cur_base = cur_host.split(".")[0]
             if cur_base in _SEARCH_SITE_URLS:
-                return ("url", _SEARCH_SITE_URLS[cur_base].format(q=urllib.parse.quote_plus(q)), q)
+                return ("url", _format_search_url(_SEARCH_SITE_URLS[cur_base], q), q)
             return ("in_page", cur_host, q)
-        return ("url", _SEARCH_SITE_URLS["coupang"].format(q=urllib.parse.quote_plus(q)), q)
+        return ("url", _format_search_url(_SEARCH_SITE_URLS["coupang"], q), q)
 
-    # 2. SPA sites that require in-page search box (e.g. Halfclub)
+    # 2. SPA sites that require in-page search box
     base_key = site_raw.removeprefix("https://").removeprefix("http://").removeprefix("www.").split("/")[0].split(".")[0]
     for cand in (site_raw, base_key):
         if cand in _SITE_HOMEPAGES:
@@ -889,7 +939,7 @@ def _resolve_search_target(site: str, query: str, current_url: str = "") -> tupl
     # 3. Known registered site template (exact or base domain match)
     for cand in (site_raw, base_key):
         if cand in _SEARCH_SITE_URLS:
-            return ("url", _SEARCH_SITE_URLS[cand].format(q=urllib.parse.quote_plus(q)), q)
+            return ("url", _format_search_url(_SEARCH_SITE_URLS[cand], q), q)
 
     # 4. Unknown site that matches the currently open tab -> search INSIDE that site's own search bar!
     if is_real_page and (base_key in cur_host or cur_host.split(".")[0] in site_raw):
@@ -1527,41 +1577,143 @@ def execute_chrome_action(
             if not loc.get("found"):
                 return {"ok": False, "error": f"입력창을 찾지 못했습니다 (ref={ref}, text='{text}', selector='{eff_sel}')."}
             x, y = float(loc["x"]), float(loc["y"])
+            # Count visible editable inputs before clicking so we detect SPA search overlay modals!
+            try:
+                pre_vis_inputs = int(cdp.eval_js(
+                    "document.querySelectorAll('input:not([type=\"hidden\"]), textarea').length",
+                    timeout=2.0,
+                ) or 0)
+            except Exception:
+                pre_vis_inputs = 0
             _dispatch_visible_mouse_click(cdp, x, y, label=f"입력: {value[:18]}")
-            time.sleep(0.1)
+            time.sleep(0.24)
+
+            # SPA modal search guard (Vue/React e.g. Halfclub): if clicking opened an overlay modal
+            # with a newly rendered search input, ensure that modal input is focused!
+            try:
+                modal_info = cdp.eval_js(
+                    f"""(() => {{
+                        const ae = document.activeElement;
+                        const isEditable = (el) => !!el && (
+                            el.tagName === 'TEXTAREA' ||
+                            el.isContentEditable ||
+                            (el.tagName === 'INPUT' && !['hidden','button','submit','checkbox','radio','file'].includes((el.type||'text').toLowerCase()))
+                        );
+                        const all = [...document.querySelectorAll('input:not([type="hidden"]), textarea')].filter(el => {{
+                            const cs = getComputedStyle(el);
+                            const r = el.getBoundingClientRect();
+                            return cs.display !== 'none' && cs.visibility !== 'hidden' && parseFloat(cs.opacity) > 0 && r.width >= 60 && r.height >= 16;
+                        }});
+                        if (isEditable(ae)) {{
+                            // If a NEW larger modal input appeared and is not activeElement, switch to it
+                            if (all.length > {pre_vis_inputs}) {{
+                                const last = all[all.length - 1];
+                                if (last && last !== ae) {{
+                                    const lr = last.getBoundingClientRect();
+                                    return JSON.stringify({{refocus: true, x: lr.left + lr.width / 2, y: lr.top + lr.height / 2}});
+                                }}
+                            }}
+                            return JSON.stringify({{refocus: false}});
+                        }}
+                        const cand = all[all.length - 1];
+                        if (cand) {{
+                            const cr = cand.getBoundingClientRect();
+                            return JSON.stringify({{refocus: true, x: cr.left + cr.width / 2, y: cr.top + cr.height / 2}});
+                        }}
+                        return JSON.stringify({{refocus: false}});
+                    }})()""",
+                    timeout=2.5,
+                )
+                mi = json.loads(modal_info) if isinstance(modal_info, str) else {}
+                if mi.get("refocus"):
+                    _dispatch_visible_mouse_click(cdp, float(mi["x"]), float(mi["y"]), label="검색창")
+                    time.sleep(0.15)
+            except Exception:
+                pass
 
             # Clear existing text reliably (Ctrl+A + Backspace)
             cdp.call("Input.dispatchKeyEvent", {"type": "rawKeyDown", "modifiers": 2, "windowsVirtualKeyCode": 65, "key": "a", "code": "KeyA"})
             cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", "modifiers": 2, "windowsVirtualKeyCode": 65, "key": "a", "code": "KeyA"})
             cdp.call("Input.dispatchKeyEvent", {"type": "rawKeyDown", "windowsVirtualKeyCode": 8, "key": "Backspace", "code": "Backspace"})
             cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", "windowsVirtualKeyCode": 8, "key": "Backspace", "code": "Backspace"})
-            time.sleep(0.05)
+            time.sleep(0.06)
 
             # Native UTF-8 text insertion (handles Korean Hangul + triggers React/Vue input listeners cleanly!)
-            cdp.call("Input.insertText", {"text": str(value)})
-            time.sleep(0.12)
+            val_str = str(value)
+            cdp.call("Input.insertText", {"text": val_str})
+            time.sleep(0.16)
 
-            if submit:
-                cdp.call("Input.dispatchKeyEvent", {"type": "rawKeyDown", "windowsVirtualKeyCode": 13, "key": "Enter", "code": "Enter", "text": "\r"})
+            # Verify activeElement actually received the text (React/Vue controlled input fallback)
+            try:
+                val_json = json.dumps(val_str)
+                typed_ok = cdp.eval_js(
+                    f"""(() => {{
+                        const ae = document.activeElement;
+                        if (!ae) return false;
+                        const want = {val_json};
+                        if ('value' in ae) {{
+                            if (String(ae.value || '').trim().includes(want.trim().slice(0, 8))) return true;
+                            const proto = ae.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+                            const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+                            if (setter) setter.call(ae, want);
+                            else ae.value = want;
+                            ae.dispatchEvent(new InputEvent('input', {{bubbles: true, data: want, inputType: 'insertText'}}));
+                            ae.dispatchEvent(new Event('change', {{bubbles: true}}));
+                            return String(ae.value || '').trim().length > 0;
+                        }}
+                        return true;
+                    }})()""",
+                    timeout=2.5,
+                )
+            except Exception:
+                typed_ok = True
+
+            if submit and typed_ok:
+                # Use keyDown (NOT rawKeyDown) with text="\r" so Chromium dispatches keypress & native form submit!
+                cdp.call("Input.dispatchKeyEvent", {
+                    "type": "keyDown",
+                    "windowsVirtualKeyCode": 13,
+                    "nativeVirtualKeyCode": 13,
+                    "key": "Enter",
+                    "code": "Enter",
+                    "text": "\r",
+                    "unmodifiedText": "\r",
+                })
                 cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", "windowsVirtualKeyCode": 13, "key": "Enter", "code": "Enter"})
-                # If form didn't submit on Enter alone within 0.6s, try form.requestSubmit() / search button
-                time.sleep(0.6)
+                # If Enter alone didn't navigate within 0.65s, click the SAME form's submit button (ONLY when input is non-empty!)
+                time.sleep(0.65)
                 try:
                     cur_u = cdp.eval_js("location.href", timeout=2.0)
                     if cur_u == before_url:
-                        cdp.eval_js(
+                        btn_raw = cdp.eval_js(
                             """(() => {
                                 const ae = document.activeElement;
-                                const f = ae && ae.closest ? ae.closest('form') : null;
-                                if (f) {
-                                    const btn = f.querySelector('button[type="submit"], button[class*="search"], a[class*="search"]');
-                                    if (btn) btn.click();
-                                    else if (f.requestSubmit) f.requestSubmit();
-                                    else f.submit();
+                                if (ae && 'value' in ae && !String(ae.value || '').trim()) {
+                                    return JSON.stringify({skip: true});
                                 }
+                                const f = (ae && ae.closest) ? (ae.closest('form') || ae.parentElement) : null;
+                                if (!f) return JSON.stringify({found: false});
+                                const btn = f.querySelector('button[type="submit"], button.search__submit, button[class*="search"], button[aria-label*="검색"], a[class*="search"]');
+                                if (btn) {
+                                    const r = btn.getBoundingClientRect();
+                                    if (r.width > 0 && r.height > 0) {
+                                        return JSON.stringify({found: true, x: r.left + r.width / 2, y: r.top + r.height / 2});
+                                    }
+                                    btn.click();
+                                    return JSON.stringify({clicked: true});
+                                }
+                                if (f.tagName === 'FORM') {
+                                    if (f.requestSubmit) f.requestSubmit();
+                                    else f.submit();
+                                    return JSON.stringify({clicked: true});
+                                }
+                                return JSON.stringify({found: false});
                             })()""",
-                            timeout=2.0,
+                            timeout=2.5,
                         )
+                        binfo = json.loads(btn_raw) if isinstance(btn_raw, str) else {}
+                        if binfo.get("found"):
+                            _dispatch_visible_mouse_click(cdp, float(binfo["x"]), float(binfo["y"]), label="검색")
                 except Exception:
                     pass
 
@@ -1703,7 +1855,7 @@ def execute_chrome_action(
                 const searchStr = clean(it.text || it.note || '');
                 if (!el && searchStr) {{
                     const q = searchStr.toLowerCase();
-                    const prodCands = [...document.querySelectorAll('a[href*="/vp/products/"], li[class*="product"], [class*="ProductUnit"], [class*="search-product"], [class*="banner"], article, button, a, [role="button"]')].filter(isVis);
+                    const prodCands = [...document.querySelectorAll('a[href*="/vp/products/"], div.product, [class*="product-card"], [class*="ProductCard"], [class*="goods-item"], li[class*="product"], [class*="ProductUnit"], [class*="search-product"], [class*="banner"], article, button, a, [role="button"]')].filter(isVis);
                     let subHits = prodCands.filter(e => {{
                         const r = e.getBoundingClientRect();
                         return r.width <= 1100 && r.height <= 650 && clean(e.innerText || '').toLowerCase().includes(q);
