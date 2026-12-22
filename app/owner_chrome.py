@@ -954,6 +954,123 @@ def execute_chrome_action(
         except Exception as e:
             return {"ok": False, "error": f"페이지 본문 읽기 실패: {e}"}
 
+    if act == "compare_prices":
+        q = (value or text or "").strip()
+        if not q:
+            return {"ok": False, "error": "가격 비교할 상품명(value)을 입력해 주세요."}
+        ens = ensure_chrome_running(focus=True)
+        if not ens.get("ok"):
+            return ens
+        site_list = [s.strip().lower() for s in (site or "coupang,danawa,naver_shopping").split(",") if s.strip()]
+        if not site_list:
+            site_list = ["coupang", "danawa"]
+        comparison: list[dict[str, Any]] = []
+        first_tab_id = ""
+        for idx, s_key in enumerate(site_list[:3]):
+            res_s = execute_chrome_action(
+                "search",
+                site=s_key,
+                value=q,
+                new_tab=(idx > 0),
+                on_screenshot=(on_screenshot if idx == 0 else None),
+            )
+            if idx == 0 and res_s.get("tab_id"):
+                first_tab_id = str(res_s["tab_id"])
+            prods = [p for p in (res_s.get("products") or []) if not p.get("ad")][:5]
+            if not prods:
+                prods = (res_s.get("products") or [])[:5]
+            comparison.append({
+                "site": s_key,
+                "url": res_s.get("url", ""),
+                "tab_id": res_s.get("tab_id", ""),
+                "top_products": prods,
+            })
+        if first_tab_id:
+            try:
+                _http_get_text(f"/json/activate/{first_tab_id}", timeout=2.0)
+                with _LOCK:
+                    _ACTIVE_TAB_ID = first_tab_id
+            except Exception:
+                pass
+        return {
+            "ok": True,
+            "query": q,
+            "sites_compared": [c["site"] for c in comparison],
+            "comparison": comparison,
+        }
+
+    if act == "select_option":
+        ens = ensure_chrome_running(focus=True)
+        if not ens.get("ok"):
+            return ens
+        pg = _resolve_page(tab_id)
+        if not pg:
+            return {"ok": False, "error": "활성 탭 없음"}
+        want_val = (value or text or "").strip()
+        if not want_val:
+            return {"ok": False, "error": "선택할 옵션 값(value)을 입력해 주세요."}
+        sel_js = f"""(() => {{
+            const want = {json.dumps(want_val.lower())};
+            const clean = (s) => (s || '').replace(/\\s+/g, ' ').trim();
+            // 1. Native <select> dropdown match
+            for (const s of document.querySelectorAll('select')) {{
+                const st = getComputedStyle(s);
+                if (st.display === 'none' || st.visibility === 'hidden') continue;
+                for (const opt of s.options) {{
+                    if (clean(opt.text).toLowerCase().includes(want) || clean(opt.value).toLowerCase().includes(want)) {{
+                        s.value = opt.value;
+                        s.dispatchEvent(new Event('input', {{bubbles:true}}));
+                        s.dispatchEvent(new Event('change', {{bubbles:true}}));
+                        return JSON.stringify({{ok: true, mode: 'select', chosen: clean(opt.text)}});
+                    }}
+                }}
+            }}
+            // 2. Button / option-chip / list-item match (Coupang option picker!)
+            const chips = [...document.querySelectorAll('button, li, a, label, [role="option"], [role="radio"]')];
+            for (const c of chips) {{
+                const r = c.getBoundingClientRect();
+                if (r.width < 12 || r.height < 12 || r.width > 420 || r.height > 120) continue;
+                const t = clean(c.innerText || '');
+                if (t && t.length <= 60 && t.toLowerCase().includes(want)) {{
+                    c.scrollIntoView({{behavior:'instant', block:'center'}});
+                    c.click();
+                    return JSON.stringify({{ok: true, mode: 'chip', chosen: t}});
+                }}
+            }}
+            return JSON.stringify({{ok: false, error: '옵션을 찾지 못했습니다: ' + want}});
+        }})()"""
+        with _CDPSession(pg["ws"], timeout=8.0) as cdp:
+            raw = cdp.eval_js(sel_js, timeout=6.0)
+            res_opt = json.loads(raw) if isinstance(raw, str) else {"ok": False}
+        time.sleep(0.45)
+        snap = snapshot_page(pg["id"], on_screenshot=on_screenshot)
+        return {**snap, **res_opt}
+
+    if act == "dismiss_popups":
+        ens = ensure_chrome_running(focus=False)
+        if not ens.get("ok"):
+            return ens
+        pg = _resolve_page(tab_id)
+        if not pg:
+            return {"ok": False, "error": "활성 탭 없음"}
+        pop_js = r"""(() => {
+            const clean = (s) => (s || '').replace(/\s+/g, ' ').trim();
+            const re = /^(?:닫기|오늘\s*하루\s*(?:보지\s*않기|열지\s*않기)|다시\s*보지\s*않기|동의|모두\s*동의|확인|close|dismiss|accept|agree|got it|×|✕)$/i;
+            let closed = 0;
+            for (const el of document.querySelectorAll('button, a, [role="button"], span')) {
+                const r = el.getBoundingClientRect();
+                if (r.width < 10 || r.height < 10 || r.width > 260) continue;
+                const t = clean(el.innerText || el.getAttribute('aria-label') || '');
+                if (re.test(t)) {
+                    try { el.click(); closed++; } catch(e) {}
+                }
+            }
+            return JSON.stringify({ok: true, dismissed_count: closed});
+        })()"""
+        with _CDPSession(pg["ws"], timeout=6.0) as cdp:
+            raw = cdp.eval_js(pop_js, timeout=4.0)
+            return json.loads(raw) if isinstance(raw, str) else {"ok": True, "dismissed_count": 0}
+
     if act == "search":
         q = (value or text or "").strip()
         if not q:

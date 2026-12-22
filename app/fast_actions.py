@@ -408,9 +408,19 @@ def parse_fast_intent(text: str, mode: str = "act", active_target: str = "") -> 
         if re.search(r"^(?:화면|글자|배율)\s*(?:원래대로|원래\s*크기(?:로)?|초기화)(?:\s*(?:해줘|해|줘))?$", clean, re.I):
             return {"kind": "hotkey", "key": "ctrl+0", "label": "화면 원래 크기"}
 
-    # Instant PC Live Health Check
+    # Instant PC Live Health Check, Morning Briefing & Workspace Layouts
     if re.search(r"^(?:컴퓨터|pc|피씨|시스템)\s*(?:상태|리소스|온도|속도|메모리|cpu)\s*(?:확인|체크|보여|알려)(?:해줘|줘|주세요)?$", low):
         return {"kind": "pc_health", "label": "PC 실시간 상태 확인"}
+    if re.search(r"^(?:아침\s*브리핑|오늘\s*브리핑|업무\s*브리핑|브리핑)(?:\s*(?:해줘|보여줘|알려줘))?$", clean, re.I):
+        return {"kind": "briefing", "label": "VeloDesk 브리핑"}
+    if re.search(r"^(?:창\s*)?(?:좌우\s*분할|화면\s*분할|창\s*나란히)(?:\s*(?:해줘|해|줘))?$", clean, re.I):
+        return {"kind": "workspace_preset", "preset": "split", "label": "창 좌우 분할"}
+    if re.search(r"^(?:코딩\s*모드|개발\s*모드|작업\s*모드)(?:\s*(?:켜줘|해줘|전환|실행))?$", clean, re.I):
+        return {"kind": "workspace_preset", "preset": "coding", "label": "코딩 모드"}
+    if re.search(r"^(?:집중\s*모드)(?:\s*(?:켜줘|해줘|전환|실행))?$", clean, re.I):
+        return {"kind": "workspace_preset", "preset": "focus", "label": "집중 모드"}
+    if re.search(r"^(?:클립보드\s*기록|복사\s*기록)(?:\s*(?:보여줘|열어줘|알려줘))?$", clean, re.I):
+        return {"kind": "clip_history", "label": "클립보드 기록"}
     m_calc = re.match(r"^(?:=|계산(?:\s*해줘)?\s+)(.+)$", clean, re.I)
     if m_calc:
         expr = m_calc.group(1).strip()
@@ -672,6 +682,24 @@ def execute_fast_intent(intent: dict, on_screenshot: Optional[Callable[[str], No
             f0 = res["files"][0]
             return True, f"가장 최근 다운로드 파일 **{f0['name']}** ({f0['modified']})을(를) 열었어요.", "step"
         return False, "다운로드 폴더에 최근 파일이 없어요.", "error"
+
+    if kind == "briefing":
+        import workspace_presets
+        res = workspace_presets.build_executive_briefing()
+        return True, str(res.get("markdown") or "브리핑 완료"), "ai"
+
+    if kind == "workspace_preset":
+        import workspace_presets
+        res = workspace_presets.apply_workspace_preset(str(intent.get("preset") or "split"))
+        return bool(res.get("ok")), str(res.get("message") or res.get("error") or "완료"), "step"
+
+    if kind == "clip_history":
+        import clipboard_vault
+        items = clipboard_vault.get_vault().list_items(limit=8)
+        if not items:
+            return True, "저장된 클립보드 기록이 없어요.", "ai"
+        lines = [f"- `{i+1}.` [{it.get('time')}] {it.get('preview', '')[:70]}" for i, it in enumerate(items)]
+        return True, "**스마트 클립보드 기록**\n" + "\n".join(lines), "ai"
 
     if kind == "pc_health":
         import system_hardware

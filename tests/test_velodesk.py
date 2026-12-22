@@ -385,6 +385,75 @@ def test_owner_chrome_shopping_routing_and_payment_guard():
     print("PASS test_owner_chrome_shopping_routing_and_payment_guard")
 
 
+def test_v3_redesign_clipboard_presets_and_compare():
+    import tempfile
+    import clipboard_vault
+    import fast_actions
+    import velodesk_engine
+    import workspace_presets
+
+    # 1. Persistent Smart Clipboard Vault: record, classify, block pure secrets, redact embedded secrets, pin, search, clear_unpinned
+    with tempfile.TemporaryDirectory() as td:
+        vault = clipboard_vault.ClipboardVault(path=Path(td) / "vault.json")
+        vault.record("https://www.coupang.com/np/search?q=nvme")
+        vault.record("Traceback (most recent call last):\n  ValueError: bad input")
+        # Pure secret token is rejected completely (returns None)
+        assert vault.record("api_key=sk-secret12345678901234567890") is None
+        # Longer note with embedded secret is stored with [REDACTED]
+        vault.record("Meeting notes for backend deployment config: api_key=sk-secret98765432109876543210 please rotate")
+        vault.record("def hello():\n    return 42")
+        items = vault.list_items(limit=10)
+        assert len(items) == 4, items
+        kinds = {it["kind"] for it in items}
+        assert {"url", "error", "code"}.issubset(kinds), kinds
+        # Secrets must NEVER be stored in plaintext
+        joined = "\n".join(it["text"] for it in items)
+        assert "sk-secret12345678901234567890" not in joined
+        assert "sk-secret98765432109876543210" not in joined and "[REDACTED]" in joined, joined
+        # Pinning preserves item across clear_unpinned
+        pin_id = items[0]["id"]
+        pin_res = vault.toggle_pin(pin_id)
+        assert pin_res.get("ok") and pin_res.get("pinned") is True, pin_res
+        vault.clear_unpinned()
+        rem = vault.list_items(limit=10)
+        assert len(rem) == 1 and rem[0]["id"] == pin_id, rem
+        # Search matches remaining item
+        assert len(vault.list_items(query="hello", limit=10)) == 1
+
+    # 2. Workspace presets, routines & executive briefing
+    orig_routines_file = workspace_presets.ROUTINES_FILE
+    with tempfile.TemporaryDirectory() as td:
+        workspace_presets.ROUTINES_FILE = Path(td) / "routines.json"
+        try:
+            sv = workspace_presets.save_routine("모닝 루틴", ["/briefing", "/layout coding"])
+            assert sv["ok"] and sv["total_routines"] == 1, sv
+            loaded = workspace_presets.load_routines()
+            assert "모닝 루틴" in loaded and loaded["모닝 루틴"] == ["/briefing", "/layout coding"], loaded
+            dl = workspace_presets.delete_routine("모닝 루틴")
+            assert dl["ok"] and dl["deleted"] == "모닝 루틴", dl
+            assert "모닝 루틴" not in workspace_presets.load_routines()
+        finally:
+            workspace_presets.ROUTINES_FILE = orig_routines_file
+
+    brief = workspace_presets.build_executive_briefing()
+    assert brief.get("ok") and "브리핑" in brief.get("markdown", ""), brief
+
+    # 3. v3.0 0ms fast_actions intents
+    assert fast_actions.parse_fast_intent("아침 브리핑 해줘")["kind"] == "briefing"
+    assert fast_actions.parse_fast_intent("창 좌우 분할해줘") == {"kind": "workspace_preset", "preset": "split", "label": "창 좌우 분할"}
+    assert fast_actions.parse_fast_intent("코딩 모드 켜줘")["preset"] == "coding"
+    assert fast_actions.parse_fast_intent("집중 모드 해줘")["preset"] == "focus"
+    assert fast_actions.parse_fast_intent("클립보드 기록 보여줘")["kind"] == "clip_history"
+
+    # 4. v3.0 tool schemas expose compare_prices, select_option, dismiss_popups, briefing, clipboard & workspace_preset
+    tools = {t["function"]["name"]: t["function"]["parameters"]["properties"] for t in velodesk_engine._build_tools("act")}
+    chrome_enum = set(tools["chrome_control"]["action"]["enum"])
+    assert {"compare_prices", "select_option", "dismiss_popups"}.issubset(chrome_enum), chrome_enum
+    pc_enum = set(tools["pc_utility"]["action"]["enum"])
+    assert {"clipboard_list", "clipboard_search", "clipboard_copy", "grab_selection", "briefing", "workspace_preset", "save_routine", "list_routines"}.issubset(pc_enum), pc_enum
+    print("PASS test_v3_redesign_clipboard_presets_and_compare")
+
+
 if __name__ == "__main__":
     test_fast_actions_parser()
     test_multi_router_catalog_and_config()
@@ -398,4 +467,5 @@ if __name__ == "__main__":
     test_verified_success_only_learning()
     test_desk_agc_github_stt_and_prompt_echo_guard()
     test_owner_chrome_shopping_routing_and_payment_guard()
+    test_v3_redesign_clipboard_presets_and_compare()
     print("ALL VELODESK TESTS PASSED")

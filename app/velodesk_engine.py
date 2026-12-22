@@ -565,7 +565,7 @@ def _build_tools(mode: str) -> list[dict]:
                     "properties": {
                         "action": {
                             "type": "string",
-                            "enum": ["ensure", "open", "search", "snapshot", "read_page", "click", "type", "annotate", "clear_annotations", "scroll", "tabs", "switch_tab", "close_tab", "close_duplicates", "copy_url", "back", "forward", "reload"],
+                            "enum": ["ensure", "open", "search", "compare_prices", "snapshot", "read_page", "click", "type", "select_option", "dismiss_popups", "annotate", "clear_annotations", "scroll", "tabs", "switch_tab", "close_tab", "close_duplicates", "copy_url", "back", "forward", "reload"],
                         },
                         "url": {"type": "string"},
                         "site": {"type": "string", "default": "coupang"},
@@ -885,14 +885,20 @@ def _build_tools(mode: str) -> list[dict]:
             "type": "function",
             "function": {
                 "name": "pc_utility",
-                "description": "Voice timers/reminders (set_timer, list_timers, cancel_timer) and recent Downloads/Desktop/Documents file finder (find_files, open_folder).",
+                "description": (
+                    "Everyday PC convenience utilities: set_timer, list_timers, cancel_timer, "
+                    "find_files, open_folder, clipboard_list/clipboard_search/clipboard_copy/grab_selection, "
+                    "briefing, workspace_preset (split/coding/focus/shopping), save_routine, list_routines."
+                ),
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "action": {"type": "string", "enum": ["set_timer", "list_timers", "cancel_timer", "find_files", "open_folder"]},
+                        "action": {"type": "string", "enum": ["set_timer", "list_timers", "cancel_timer", "find_files", "open_folder", "clipboard_list", "clipboard_search", "clipboard_copy", "grab_selection", "briefing", "workspace_preset", "save_routine", "list_routines"]},
                         "seconds": {"type": "integer"},
                         "label": {"type": "string"},
                         "query": {"type": "string"},
+                        "index": {"type": "integer", "default": 1},
+                        "steps": {"type": "array", "items": {"type": "string"}},
                         "folder": {"type": "string", "default": "all"},
                         "open_first": {"type": "boolean", "default": False},
                         "reveal": {"type": "boolean", "default": False},
@@ -1276,7 +1282,9 @@ def _execute_tool(
         return json.dumps(res, ensure_ascii=False)[:3800], None
 
     if name == "pc_utility":
+        import clipboard_vault
         import pc_utilities
+        import workspace_presets
         act = str(args.get("action") or "list_timers")
         if act == "set_timer":
             res = pc_utilities.set_timer(int(args.get("seconds") or 60), label=str(args.get("label") or ""))
@@ -1293,9 +1301,23 @@ def _execute_tool(
                 open_first=bool(args.get("open_first", False)),
                 reveal=bool(args.get("reveal", False)),
             )
+        elif act in ("clipboard_list", "clipboard_search"):
+            res = clipboard_vault.execute_clipboard_action("search", query=str(args.get("query") or ""), limit=12)
+        elif act == "clipboard_copy":
+            res = clipboard_vault.execute_clipboard_action("copy", index=int(args.get("index") or 1))
+        elif act == "grab_selection":
+            res = clipboard_vault.execute_clipboard_action("grab_selection")
+        elif act == "briefing":
+            res = workspace_presets.build_executive_briefing()
+        elif act == "workspace_preset":
+            res = workspace_presets.apply_workspace_preset(str(args.get("query") or args.get("label") or "split"))
+        elif act == "save_routine":
+            res = workspace_presets.save_routine(str(args.get("label") or ""), list(args.get("steps") or []))
+        elif act == "list_routines":
+            res = {"ok": True, "routines": workspace_presets.load_routines()}
         else:
             res = {"ok": False, "error": f"unknown pc_utility action: {act}"}
-        return json.dumps(res, ensure_ascii=False)[:2800], None
+        return json.dumps(res, ensure_ascii=False)[:3200], None
 
     if name == "workspace_lookup":
         import workspace_memory

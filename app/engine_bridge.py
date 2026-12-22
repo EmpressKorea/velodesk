@@ -312,6 +312,40 @@ class CommandRunner:
             cb.on_done(True, "크롬 화면의 색연필 표시를 지웠어요.")
             return
 
+        if cmd == "/briefing":
+            import workspace_presets
+            cb.on_status("running", "VeloDesk 브리핑 수집 중...")
+            res = workspace_presets.build_executive_briefing()
+            msg = str(res.get("markdown") or "브리핑 생성 실패")
+            cb.on_log("ai", msg)
+            cb.on_status("done", f"브리핑 완료 ({res.get('elapsed_ms', 0)}ms)")
+            cb.on_done(True, msg)
+            return
+
+        if cmd == "/layout":
+            import workspace_presets
+            preset = arg or "split"
+            res = workspace_presets.apply_workspace_preset(preset)
+            msg = str(res.get("message") or res.get("error") or "프리셋 적용 완료")
+            cb.on_log("step" if res.get("ok") else "error", msg)
+            cb.on_status("done" if res.get("ok") else "error", f"창 레이아웃 · {preset}")
+            cb.on_done(bool(res.get("ok")), msg)
+            return
+
+        if cmd == "/clip":
+            import clipboard_vault
+            items = clipboard_vault.get_vault().list_items(query=arg, limit=10)
+            if not items:
+                cb.on_log("ai", "저장된 클립보드 기록이 없어요.")
+                cb.on_done(True, "클립보드 기록 없음")
+                return
+            lines = [f"- `{i+1}.` [{it.get('time')}] `{it.get('kind')}` {it.get('preview', '')[:72]}" for i, it in enumerate(items)]
+            msg = "**스마트 클립보드 기록**\n" + "\n".join(lines)
+            cb.on_log("ai", msg)
+            cb.on_status("done", f"클립보드 {len(items)}건")
+            cb.on_done(True, msg)
+            return
+
         if cmd == "/clear":
             self.clear_history()
             cb.on_log("info", "현재 대화 흐름을 초기화했습니다. (검증된 장기 기억은 유지됩니다 · 전체 삭제는 /memory clear)")

@@ -52,6 +52,9 @@ SLASH_COMMANDS: list[tuple[str, str]] = [
     ("/timer ", "음성 알림 타이머 (예: /timer 10분 라면)"),
     ("/downloads", "최근 다운로드 파일 목록·바로 열기"),
     ("/clearmarks", "크롬 화면 색연필 동그라미 즉시 지우기"),
+    ("/briefing", "내 PC·크롬·타이머·클립보드 아침 브리핑"),
+    ("/layout ", "창 배치 프리셋 (split / coding / focus / shopping)"),
+    ("/clip", "스마트 클립보드 기록 검색·재사용"),
     ("/doctor", "VeloDesk 엔진 자가 진단"),
 ]
 
@@ -63,6 +66,7 @@ HOTKEY_SUMMON = 101     # Ctrl+Alt+Space
 HOTKEY_VOICE = 102      # Ctrl+Alt+V
 HOTKEY_STOP = 103       # Ctrl+Shift+X
 HOTKEY_LIVE_CHAT = 104  # Alt+V (One-key instant live voice conversation)
+HOTKEY_SELECTION = 105  # Ctrl+Alt+Q (선택한 글 즉시 AI 작업 — 번역·요약·설명)
 
 MODES = [
     ("act", "화면 제어", "Skydive처럼 화면을 보고 마우스·키보드로 직접 작업"),
@@ -82,44 +86,44 @@ QUICK_FLOWS = [
 
 THEMES = {
     "dark": {
-        "pill_bg": "rgba(33, 33, 35, 246)",
-        "pill_border": "rgba(255, 255, 255, 26)",
-        "sub_bg": "rgba(28, 28, 30, 242)",
-        "panel_bg": "rgba(28, 28, 30, 248)",
-        "card_bg": "rgba(44, 44, 48, 235)",
-        "input_bg": "rgba(47, 47, 51, 235)",
-        "hover_bg": "rgba(255, 255, 255, 18)",
-        "ink": "#ECECEC",
+        "pill_bg": "rgba(17, 19, 25, 248)",
+        "pill_border": "rgba(255, 255, 255, 34)",
+        "sub_bg": "rgba(15, 18, 24, 245)",
+        "panel_bg": "rgba(16, 19, 26, 250)",
+        "card_bg": "rgba(28, 32, 42, 242)",
+        "input_bg": "rgba(33, 38, 49, 245)",
+        "hover_bg": "rgba(56, 189, 248, 28)",
+        "ink": "#E8EDF5",
         "ink_strong": "#FFFFFF",
-        "ink_muted": "#9A9AA0",
-        "primary_bg": "#FFFFFF",
-        "primary_fg": "#0D0D0D",
-        "primary_hover": "#E5E5E5",
-        "user_bubble": "#2F2F33",
-        "border": "rgba(255, 255, 255, 18)",
-        "wave_idle": "#D4D4D8",
-        "wave_active": "#FFFFFF",
+        "ink_muted": "#94A3B8",
+        "primary_bg": "#38BDF8",
+        "primary_fg": "#071019",
+        "primary_hover": "#7DD3FC",
+        "user_bubble": "#252C3B",
+        "border": "rgba(255, 255, 255, 22)",
+        "wave_idle": "#CBD5E1",
+        "wave_active": "#38BDF8",
         "stop_bg": "#EF4444",
         "stop_fg": "#FFFFFF",
     },
     "light": {
-        "pill_bg": "rgba(255, 255, 255, 248)",
-        "pill_border": "rgba(0, 0, 0, 22)",
-        "sub_bg": "rgba(250, 250, 252, 245)",
-        "panel_bg": "rgba(255, 255, 255, 250)",
-        "card_bg": "rgba(244, 244, 246, 245)",
-        "input_bg": "rgba(243, 244, 246, 255)",
-        "hover_bg": "rgba(0, 0, 0, 14)",
-        "ink": "#18181B",
-        "ink_strong": "#09090B",
-        "ink_muted": "#71717A",
-        "primary_bg": "#0D0D0D",
+        "pill_bg": "rgba(255, 255, 255, 250)",
+        "pill_border": "rgba(15, 23, 42, 26)",
+        "sub_bg": "rgba(248, 250, 252, 248)",
+        "panel_bg": "rgba(255, 255, 255, 252)",
+        "card_bg": "rgba(241, 245, 249, 245)",
+        "input_bg": "rgba(241, 245, 249, 255)",
+        "hover_bg": "rgba(2, 132, 199, 18)",
+        "ink": "#0F172A",
+        "ink_strong": "#020617",
+        "ink_muted": "#64748B",
+        "primary_bg": "#0284C7",
         "primary_fg": "#FFFFFF",
-        "primary_hover": "#27272A",
-        "user_bubble": "#F4F4F5",
-        "border": "rgba(0, 0, 0, 14)",
-        "wave_idle": "#3F3F46",
-        "wave_active": "#0D0D0D",
+        "primary_hover": "#0369A1",
+        "user_bubble": "#E0F2FE",
+        "border": "rgba(15, 23, 42, 16)",
+        "wave_idle": "#334155",
+        "wave_active": "#0284C7",
         "stop_bg": "#DC2626",
         "stop_fg": "#FFFFFF",
     },
@@ -579,6 +583,8 @@ class SignalBridge(QtCore.QObject):
     wakeWordDetected = QtCore.Signal(str)
     doubleEscPressed = QtCore.Signal()
     relistenRequested = QtCore.Signal()
+    hubHealthReady = QtCore.Signal(str)
+    selectionGrabbed = QtCore.Signal(str)
 
 
 class HotkeyEventFilter(QtCore.QAbstractNativeEventFilter):
@@ -600,15 +606,15 @@ class HotkeyEventFilter(QtCore.QAbstractNativeEventFilter):
 class VeloDeskDesk(QtWidgets.QWidget):
     """Exact OpenAI Skydive-style top-center floating pill + subtle subtitle + clean ChatGPT popover."""
 
-    ISLAND_IDLE_W = 228
+    ISLAND_IDLE_W = 264
     ISLAND_LIVE_W = 396
     ISLAND_H = 44
     PILL_W = 584
     PILL_H = 52
     TOAST_W = 420
     SUB_H = 30
-    PANEL_W = 584
-    PANEL_H = 420
+    PANEL_W = 620
+    PANEL_H = 468
     SLASH_H = 168
     PAD = 18
 
@@ -671,6 +677,8 @@ class VeloDeskDesk(QtWidgets.QWidget):
         self._stream_dirty: bool = False
         self._outside_mouse_was_down: bool = False
         self._mesh_refreshing: bool = False
+        self._hub_refreshing: bool = False
+        self._step_trail: list[str] = []
 
         self.signals = SignalBridge()
         self.runner = engine_bridge.CommandRunner()
@@ -729,6 +737,11 @@ class VeloDeskDesk(QtWidgets.QWidget):
             workspace_memory.warmup_async()
         except Exception:
             pass
+        try:
+            import clipboard_vault
+            clipboard_vault.get_vault().start_watcher()
+        except Exception:
+            pass
 
         self._last_voice_activity_at = time.monotonic()
         self._consecutive_ignored_speech = 0
@@ -750,8 +763,13 @@ class VeloDeskDesk(QtWidgets.QWidget):
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
         hwnd = int(self.winId())
-        for hk in (HOTKEY_SUMMON, HOTKEY_VOICE, HOTKEY_STOP, HOTKEY_LIVE_CHAT):
+        for hk in (HOTKEY_SUMMON, HOTKEY_VOICE, HOTKEY_STOP, HOTKEY_LIVE_CHAT, HOTKEY_SELECTION):
             win_native.unregister_hotkey(hwnd, hk)
+        try:
+            import clipboard_vault
+            clipboard_vault.get_vault().stop_watcher()
+        except Exception:
+            pass
         self.esc_watcher.stop()
         if hasattr(self, "wake_listener"):
             self.wake_listener.stop()
@@ -766,15 +784,42 @@ class VeloDeskDesk(QtWidgets.QWidget):
         win_native.register_hotkey(hwnd, HOTKEY_VOICE, win_native.MOD_CONTROL | win_native.MOD_ALT, win_native.VK_V)
         win_native.register_hotkey(hwnd, HOTKEY_LIVE_CHAT, win_native.MOD_ALT, win_native.VK_V)
         win_native.register_hotkey(hwnd, HOTKEY_STOP, win_native.MOD_CONTROL | win_native.MOD_SHIFT, win_native.VK_X)
+        win_native.register_hotkey(hwnd, HOTKEY_SELECTION, win_native.MOD_CONTROL | win_native.MOD_ALT, 0x51)
 
     def handle_hotkey(self, hk_id: int) -> None:
         if hk_id == HOTKEY_SUMMON:
             self.summon()
         elif hk_id in (HOTKEY_VOICE, HOTKEY_LIVE_CHAT):
             self._hotkey_instant_talk()
+        elif hk_id == HOTKEY_SELECTION:
+            self._hotkey_selection_copilot()
         elif hk_id == HOTKEY_STOP:
             self._set_live_conv(False)
             self._stop_current()
+
+    def _hotkey_selection_copilot(self) -> None:
+        """Ctrl+Alt+Q: Capture currently selected text in ANY app and open VeloDesk ready to act."""
+        def _grab() -> None:
+            try:
+                import clipboard_vault
+                txt = clipboard_vault.grab_selected_text()
+            except Exception:
+                txt = ""
+            self.signals.selectionGrabbed.emit(txt)
+
+        threading.Thread(target=_grab, name="velodesk-sel-grab", daemon=True).start()
+
+    def _open_selection_prompt(self, txt: str) -> None:
+        self.summon(focus_input=True)
+        self._open_panel(tab=0)
+        if txt:
+            preview = re.sub(r"\s+", " ", txt)[:120]
+            self._append_chat("info", f"📋 선택된 글 감지됨 ({len(txt)}자): \"{preview}{'...' if len(txt) > 120 else ''}\"")
+            self.input_box.setText("방금 선택한 글 핵심 요약하고 자연스럽게 번역해줘")
+            self.input_box.selectAll()
+            self._sync_primary_btn()
+        else:
+            self._append_chat("info", "선택된 글이 없어 클립보드/화면 기준으로 바로 물어보실 수 있어요.")
 
     def _hotkey_instant_talk(self) -> None:
         self.summon(focus_input=False)
@@ -1081,7 +1126,7 @@ class VeloDeskDesk(QtWidgets.QWidget):
         nav = QtWidgets.QHBoxLayout()
         nav.setSpacing(4)
         self.tab_btns: list[QtWidgets.QPushButton] = []
-        for idx, title in enumerate(["대화", "AI 연결", "메쉬", "설정"]):
+        for idx, title in enumerate(["대화", "도구함", "AI 연결", "메쉬", "설정"]):
             b = QtWidgets.QPushButton(title)
             b.setObjectName("tabBtn")
             b.setCheckable(True)
@@ -1127,6 +1172,7 @@ class VeloDeskDesk(QtWidgets.QWidget):
 
         self.pages = QtWidgets.QStackedWidget()
         self.pages.addWidget(self._build_chat_page())
+        self.pages.addWidget(self._build_hub_page())
         self.pages.addWidget(self._build_ai_connect_page())
         self.pages.addWidget(self._build_mesh_page())
         self.pages.addWidget(self._build_settings_page())
@@ -1140,6 +1186,13 @@ class VeloDeskDesk(QtWidgets.QWidget):
         lay = QtWidgets.QVBoxLayout(page)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(8)
+
+        # Live Step Timeline Ribbon (transparent real-time agent step observability)
+        self.step_timeline = QtWidgets.QLabel("")
+        self.step_timeline.setObjectName("stepTimeline")
+        self.step_timeline.setWordWrap(True)
+        self.step_timeline.hide()
+        lay.addWidget(self.step_timeline)
 
         self.chat_view = QtWidgets.QTextBrowser()
         self.chat_view.setObjectName("chatView")
@@ -1158,20 +1211,27 @@ class VeloDeskDesk(QtWidgets.QWidget):
         self.shot_preview.hide()
         lay.addWidget(self.shot_preview)
 
-        # Subtle bottom suggestion chips (Skydive quick actions + Live Conversation toggle)
+        # Subtle bottom suggestion chips (2026 Quick Actions + Live Conversation toggle)
         chips = QtWidgets.QHBoxLayout()
         chips.setSpacing(6)
         for label, cmd in [
-            ("화면 요약", "/read"),
-            ("번역", "/translate"),
-            ("AI 뉴스 영상", "유튜브에 최신 AI 소식 영어 유명한 영상 하나 틀어줘"),
-            ("화면 보기", "/shot"),
+            ("브리핑", "/briefing"),
+            ("페이지 요약", "현재 크롬 페이지 핵심 요약해줘"),
+            ("PC 상태", "/hw"),
+            ("연필 지우기", "/clearmarks"),
         ]:
             b = QtWidgets.QPushButton(label)
             b.setObjectName("subtleChip")
             b.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
             b.clicked.connect(lambda _c, c=cmd: self._run_quick(c))
             chips.addWidget(b)
+
+        hub_chip = QtWidgets.QPushButton("도구함")
+        hub_chip.setObjectName("subtleChip")
+        hub_chip.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        hub_chip.setToolTip("클립보드 기록 · PC 상태 · 타이머 · 창 프리셋 열기")
+        hub_chip.clicked.connect(lambda: self._switch_tab(1))
+        chips.addWidget(hub_chip)
 
         self.live_conv_chip = QtWidgets.QPushButton("대화 모드")
         self.live_conv_chip.setObjectName("subtleChip")
@@ -1185,6 +1245,165 @@ class VeloDeskDesk(QtWidgets.QWidget):
         chips.addStretch(1)
         lay.addLayout(chips)
         return page
+
+    def _build_hub_page(self) -> QtWidgets.QWidget:
+        """2026 VeloDesk Productivity Hub: Live PC Telemetry, 1-Click Actions, Timers & Smart Clipboard Vault."""
+        page = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(page)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(8)
+
+        health_card = QtWidgets.QFrame()
+        health_card.setObjectName("hubCard")
+        hc_lay = QtWidgets.QHBoxLayout(health_card)
+        hc_lay.setContentsMargins(11, 8, 9, 8)
+        hc_lay.setSpacing(8)
+        self.hub_health_lbl = QtWidgets.QLabel("PC 상태 불러오는 중...")
+        self.hub_health_lbl.setObjectName("hubHealthLbl")
+        self.hub_health_lbl.setWordWrap(True)
+        hc_lay.addWidget(self.hub_health_lbl, 1)
+        ref_btn = QtWidgets.QPushButton("새로고침")
+        ref_btn.setObjectName("ghostSmall")
+        ref_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        ref_btn.clicked.connect(self._refresh_hub_panel)
+        hc_lay.addWidget(ref_btn)
+        lay.addWidget(health_card)
+
+        grid = QtWidgets.QGridLayout()
+        grid.setSpacing(6)
+        actions = [
+            ("☀ 아침 브리핑", "/briefing"),
+            ("🖍 연필 지우기", "/clearmarks"),
+            ("📄 페이지 요약", "현재 크롬 페이지 핵심 요약해줘"),
+            ("🗂 중복 탭 정리", "중복 탭 정리해줘"),
+            ("🪟 창 좌우 분할", "/layout split"),
+            ("🎯 집중 모드", "/layout focus"),
+            ("⏱ 5분 타이머", "/timer 5분"),
+            ("📥 최근 다운로드", "/downloads"),
+        ]
+        for idx, (lbl, cmd) in enumerate(actions):
+            btn = QtWidgets.QPushButton(lbl)
+            btn.setObjectName("subtleChip")
+            btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(lambda _c, c=cmd: (self._switch_tab(0), self._run_quick(c)))
+            grid.addWidget(btn, idx // 4, idx % 4)
+        lay.addLayout(grid)
+
+        clip_hdr = QtWidgets.QHBoxLayout()
+        clip_hdr.setSpacing(6)
+        lbl_c = QtWidgets.QLabel("스마트 클립보드 기록 (Ctrl+Alt+Q 선택글 즉시 분석)")
+        lbl_c.setObjectName("mutedLabel")
+        clip_hdr.addWidget(lbl_c)
+        clip_hdr.addStretch(1)
+        self.hub_clip_search = QtWidgets.QLineEdit()
+        self.hub_clip_search.setObjectName("subInput")
+        self.hub_clip_search.setPlaceholderText("클립보드 검색...")
+        self.hub_clip_search.setFixedWidth(155)
+        self.hub_clip_search.textChanged.connect(lambda _t: self._refresh_clip_list())
+        clip_hdr.addWidget(self.hub_clip_search)
+        lay.addLayout(clip_hdr)
+
+        self.hub_clip_list = QtWidgets.QListWidget()
+        self.hub_clip_list.setObjectName("slashList")
+        self.hub_clip_list.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.hub_clip_list.itemDoubleClicked.connect(lambda _it: self._hub_clip_action("copy"))
+        lay.addWidget(self.hub_clip_list, 1)
+
+        clip_btns = QtWidgets.QHBoxLayout()
+        clip_btns.setSpacing(6)
+        for lbl, op in [
+            ("복사", "copy"),
+            ("번역하기", "translate"),
+            ("요약하기", "summarize"),
+            ("설명해줘", "explain"),
+            ("비우기", "clear"),
+        ]:
+            b = QtWidgets.QPushButton(lbl)
+            b.setObjectName("ghostSmall")
+            b.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+            b.clicked.connect(lambda _c, o=op: self._hub_clip_action(o))
+            clip_btns.addWidget(b)
+        clip_btns.addStretch(1)
+        lay.addLayout(clip_btns)
+        return page
+
+    def _refresh_clip_list(self) -> None:
+        if not hasattr(self, "hub_clip_list"):
+            return
+        try:
+            import clipboard_vault
+            q = self.hub_clip_search.text().strip() if hasattr(self, "hub_clip_search") else ""
+            items = clipboard_vault.get_vault().list_items(query=q, limit=18)
+        except Exception:
+            items = []
+        self.hub_clip_list.clear()
+        tag_map = {"url": "🔗", "code": "💻", "error": "⚠", "text": "📝"}
+        for it in items:
+            pin = "📌 " if it.get("pinned") else ""
+            ic = tag_map.get(str(it.get("kind") or "text"), "📝")
+            txt = f"{pin}{ic} [{it.get('time', '')}] {it.get('preview', '')[:78]}"
+            li = QtWidgets.QListWidgetItem(txt)
+            li.setData(QtCore.Qt.ItemDataRole.UserRole, it)
+            self.hub_clip_list.addItem(li)
+
+    def _hub_clip_action(self, op: str) -> None:
+        import clipboard_vault
+        if op == "clear":
+            clipboard_vault.get_vault().clear_unpinned()
+            self._refresh_clip_list()
+            return
+        cur = self.hub_clip_list.currentItem()
+        if not cur and self.hub_clip_list.count() > 0:
+            cur = self.hub_clip_list.item(0)
+        if not cur:
+            return
+        it = cur.data(QtCore.Qt.ItemDataRole.UserRole) or {}
+        txt = str(it.get("text") or "")
+        if not txt:
+            return
+        clipboard_vault.set_clipboard_text(txt)
+        if op == "copy":
+            self._show_toast("클립보드에 다시 복사했어요.", ms=2200)
+            return
+        self._switch_tab(0)
+        if op == "translate":
+            self._run_quick("/translate")
+        elif op == "summarize":
+            self._run_quick(f"아래 클립보드 내용을 핵심만 3줄로 요약해줘:\n{txt[:2500]}")
+        elif op == "explain":
+            self._run_quick(f"아래 내용을 쉽게 설명해줘:\n{txt[:2500]}")
+
+    def _refresh_hub_panel(self) -> None:
+        self._refresh_clip_list()
+        if self._hub_refreshing:
+            return
+        self._hub_refreshing = True
+
+        def _worker() -> None:
+            summary = "PC 상태 확인 실패"
+            try:
+                import pc_utilities
+                import system_hardware
+                lv = system_hardware.inspect_live_usage()
+                tms = pc_utilities.list_timers().get("timers") or []
+                if lv.get("ok"):
+                    ram = lv.get("ram") or {}
+                    gpu_s = ""
+                    if lv.get("gpu"):
+                        g0 = lv["gpu"][0]
+                        gpu_s = f"  ·  GPU {g0['temp_c']}°C ({g0['vram_used_gb']}/{g0['vram_total_gb']}GB)"
+                    tm_s = f"  ·  ⏱ {tms[0]['remaining']}" if tms else ""
+                    summary = f"CPU {lv.get('cpu_pct')}%  ·  RAM {ram.get('used_gb')}/{ram.get('total_gb')}GB ({ram.get('used_pct')}%){gpu_s}{tm_s}"
+            except Exception as e:
+                summary = f"상태 조회 오류: {e}"
+            self.signals.hubHealthReady.emit(summary)
+
+        threading.Thread(target=_worker, name="velodesk-hub-refresh", daemon=True).start()
+
+    def _apply_hub_health(self, text: str) -> None:
+        self._hub_refreshing = False
+        if hasattr(self, "hub_health_lbl"):
+            self.hub_health_lbl.setText(text)
 
     def _build_ai_connect_page(self) -> QtWidgets.QWidget:
         """Beginner-friendly Zero-Friction AI Connect Studio + Multi-AI Concurrent Router."""
@@ -1544,6 +1763,8 @@ class VeloDeskDesk(QtWidgets.QWidget):
         self.signals.wakeWordDetected.connect(self._on_wake_word_detected)
         self.signals.doubleEscPressed.connect(self._on_double_esc)
         self.signals.relistenRequested.connect(self._on_relisten_requested)
+        self.signals.hubHealthReady.connect(self._apply_hub_health)
+        self.signals.selectionGrabbed.connect(self._open_selection_prompt)
 
     # ---------------- Dragging the Floating Pill ----------------
 
@@ -1768,6 +1989,25 @@ class VeloDeskDesk(QtWidgets.QWidget):
                 padding: 5px 13px;
                 color: {t["primary_fg"]};
                 font-size: 12px;
+                font-weight: 600;
+            }}
+            QFrame#hubCard {{
+                background-color: {t["card_bg"]};
+                border: 1px solid {t["border"]};
+                border-radius: 13px;
+            }}
+            QLabel#hubHealthLbl {{
+                color: {t["ink_strong"]};
+                font-size: 12px;
+                font-weight: 600;
+            }}
+            QLabel#stepTimeline {{
+                background-color: rgba(56, 189, 248, 20);
+                border: 1px solid rgba(56, 189, 248, 70);
+                border-radius: 10px;
+                padding: 4px 10px;
+                color: #38BDF8;
+                font-size: 11.5px;
                 font-weight: 600;
             }}
             QPushButton#subtleChip {{
@@ -2149,8 +2389,10 @@ class VeloDeskDesk(QtWidgets.QWidget):
         elif ok and summary and summary not in ("__STOP_CONVERSATION__", "중지됨"):
             self._last_ai_text = summary
 
-        if self._panel_open and self.pages.currentIndex() == 2:
+        if self._panel_open and self.pages.currentIndex() == 3:
             self._refresh_mesh_panel()
+        elif self._panel_open and self.pages.currentIndex() == 1:
+            self._refresh_hub_panel()
         self._done_reset_timer.start(2400)
 
         if summary == "__STOP_CONVERSATION__":
@@ -2697,8 +2939,10 @@ class VeloDeskDesk(QtWidgets.QWidget):
             self.panel.show()
             if not self._outside_click_timer.isActive():
                 self._outside_click_timer.start()
-            if self.pages.currentIndex() == 2:
+            if self.pages.currentIndex() == 3:
                 self._refresh_mesh_panel()
+            elif self.pages.currentIndex() == 1:
+                self._refresh_hub_panel()
         else:
             if not self._composer_open:
                 self._outside_click_timer.stop()
@@ -2710,9 +2954,11 @@ class VeloDeskDesk(QtWidgets.QWidget):
             b.setChecked(i == index)
         self.pages.setCurrentIndex(index)
         if index == 1:
+            self._refresh_hub_panel()
+        elif index == 2:
             self._prov_cfg = multi_router.load_providers_config()
             self._refresh_provider_list(select_idx=max(0, self.prov_list.currentRow()))
-        elif index == 2:
+        elif index == 3:
             self._refresh_mesh_panel()
 
     # ---------------- Beginner AI Connect & Multi-AI Routing Handlers ----------------
@@ -2956,6 +3202,16 @@ class VeloDeskDesk(QtWidgets.QWidget):
     def _append_chat(self, kind: str, message: str) -> None:
         if not message:
             return
+        if kind == "user":
+            self._step_trail.clear()
+            if hasattr(self, "step_timeline"):
+                self.step_timeline.hide()
+        elif kind == "step":
+            short = message.split("\n", 1)[0][:34]
+            self._step_trail.append(f"✓ {short}")
+            if hasattr(self, "step_timeline"):
+                self.step_timeline.setText("  →  ".join(self._step_trail[-4:]))
+                self.step_timeline.show()
         el = (time.time() - self._task_started_at) if (kind == "ai" and self._task_started_at > 0.0) else 0.0
         if kind == "ai":
             self._last_ai_text = message
@@ -3126,17 +3382,27 @@ def run_qa_shots(out_dir: Path) -> int:
     desk._append_chat("ai", "메모장을 열고 오늘 회의 핵심 내용 3건을 정리해 입력했습니다.")
     snap("03_skydive_dark_popover")
 
-    # 4. VeloDesk AI Connect & Multi-AI Routing Tab (Dark)
+    # 4. VeloDesk Productivity Hub Tab (Dark) — PC Health, 1-Click Actions, Smart Clipboard Vault
     desk._set_visual_state("idle", "")
     desk._open_panel(tab=1)
+    desk._refresh_hub_panel()
     desk._sync_primary_btn()
-    snap("04_velodesk_ai_connect")
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < 3.0 and "불러오는 중" in desk.hub_health_lbl.text():
+        app.processEvents()
+        time.sleep(0.08)
+    snap("04_velodesk_hub")
 
-    # 5. Light Mode (Browser Mesh tab)
-    desk._toggle_theme()
+    # 5. VeloDesk AI Connect & Multi-AI Routing Tab (Dark)
     desk._open_panel(tab=2)
     desk._sync_primary_btn()
-    snap("05_velodesk_light_mesh")
+    snap("05_velodesk_ai_connect")
+
+    # 6. Light Mode (Browser Mesh tab)
+    desk._toggle_theme()
+    desk._open_panel(tab=3)
+    desk._sync_primary_btn()
+    snap("06_velodesk_light_mesh")
 
     desk.close()
     return 0
