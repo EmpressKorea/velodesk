@@ -332,6 +332,23 @@ def make_close_icon(color: str, size: int = 16) -> QtGui.QIcon:
     return QtGui.QIcon(pix)
 
 
+def make_keyboard_icon(color: str, size: int = 16) -> QtGui.QIcon:
+    pix, p = _icon_canvas(size)
+    pen = QtGui.QPen(QtGui.QColor(color), 1.4)
+    pen.setCapStyle(QtCore.Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(QtCore.Qt.PenJoinStyle.RoundJoin)
+    p.setPen(pen)
+    p.setBrush(QtCore.Qt.BrushStyle.NoBrush)
+    p.drawRoundedRect(QtCore.QRectF(1.8, 3.6, size - 3.6, size - 7.2), 2.4, 2.4)
+    p.setPen(QtCore.Qt.PenStyle.NoPen)
+    p.setBrush(QtGui.QColor(color))
+    for kx in (4.2, 6.8, 9.4, 11.8):
+        p.drawEllipse(QtCore.QPointF(kx, 6.6), 0.85, 0.85)
+    p.drawRoundedRect(QtCore.QRectF(4.6, 9.2, size - 9.2, 1.5), 0.75, 0.75)
+    p.end()
+    return QtGui.QIcon(pix)
+
+
 def make_chevron_icon(color: str, up: bool = False, size: int = 16) -> QtGui.QIcon:
     pix, p = _icon_canvas(size)
     pen = QtGui.QPen(QtGui.QColor(color), 1.6)
@@ -578,8 +595,12 @@ class HotkeyEventFilter(QtCore.QAbstractNativeEventFilter):
 class VeloDeskDesk(QtWidgets.QWidget):
     """Exact OpenAI Skydive-style top-center floating pill + subtle subtitle + clean ChatGPT popover."""
 
+    ISLAND_IDLE_W = 228
+    ISLAND_LIVE_W = 396
+    ISLAND_H = 44
     PILL_W = 584
-    PILL_H = 54
+    PILL_H = 52
+    TOAST_W = 420
     SUB_H = 30
     PANEL_W = 584
     PANEL_H = 420
@@ -608,11 +629,14 @@ class VeloDeskDesk(QtWidgets.QWidget):
         self.mode = self.cfg.get("mode", "act")
         self.backend = self.cfg.get("backend", "auto")
         self._state = "idle"
+        self._composer_open = False
         self._panel_open = False
         self._panel_pinned = False
         self._panel_opened_at = 0.0
         self._slash_open = False
         self._sub_visible = False
+        self._toast_visible = False
+        self._live_caption_text = ""
         self._base_sub_label = ""
         self._drag_offset: Optional[QtCore.QPoint] = None
         self._task_started_at = 0.0
@@ -678,6 +702,10 @@ class VeloDeskDesk(QtWidgets.QWidget):
         self._done_reset_timer = QtCore.QTimer(self)
         self._done_reset_timer.setSingleShot(True)
         self._done_reset_timer.timeout.connect(self._reset_after_done)
+
+        self._toast_timer = QtCore.QTimer(self)
+        self._toast_timer.setSingleShot(True)
+        self._toast_timer.timeout.connect(self._hide_toast)
 
         # Keyboard shortcuts for fast UX
         QtGui.QShortcut(QtGui.QKeySequence("Ctrl+L"), self, self._clear_chat)
@@ -749,6 +777,7 @@ class VeloDeskDesk(QtWidgets.QWidget):
         self.raise_()
         self.activateWindow()
         if focus_input:
+            self._set_composer_open(True)
             self.input_box.setFocus()
             self.input_box.selectAll()
 
@@ -764,7 +793,7 @@ class VeloDeskDesk(QtWidgets.QWidget):
     # ---------------- Outside-Click Auto-Close (Closes Conversation Popover Smoothly) ----------------
 
     def _can_auto_close_panel(self) -> bool:
-        if not self._panel_open or self._panel_pinned:
+        if (not self._panel_open and not self._composer_open) or self._panel_pinned:
             return False
         if not self.cfg.get("close_on_outside_click", True):
             return False
@@ -772,8 +801,9 @@ class VeloDeskDesk(QtWidgets.QWidget):
             return False
         if time.monotonic() - self._panel_opened_at < 0.28:
             return False
-        # Do not auto-close while VeloDesk is actively driving SendInput, recording voice, or speaking
-        if self.runner.is_running or self._recording or self.speaker.is_speaking:
+        if self._composer_open and self.input_box.text().strip():
+            return False
+        if self.runner.is_running or self.speaker.is_speaking:
             return False
         return True
 
@@ -782,32 +812,99 @@ class VeloDeskDesk(QtWidgets.QWidget):
             if self._slash_open:
                 self._hide_slash_menu()
             if self._can_auto_close_panel() and not self._live_conv:
-                # Slight defer lets child popup menus register as activePopupWidget first
                 QtCore.QTimer.singleShot(35, self._maybe_close_on_deactivate)
         return super().event(event)
 
     def _maybe_close_on_deactivate(self) -> None:
         if not self.isActiveWindow() and self._can_auto_close_panel() and not self._live_conv:
-            self._set_panel_open(False)
+            self._collapse_to_island()
 
     def _check_outside_click(self) -> None:
-        """Handles outside clicks even when the popover was open without holding keyboard focus."""
-        if not self._panel_open:
+        if not self._panel_open and not self._composer_open:
             self._outside_click_timer.stop()
             self._outside_mouse_was_down = False
             return
         down = win_native.is_mouse_button_down()
         if down and not self._outside_mouse_was_down:
             if self._can_auto_close_panel():
-                gx, gy = win_native.get_cursor_pos()
-                # Convert physical cursor coords via Qt's logical global pos for HiDPI accuracy
                 qpos = QtGui.QCursor.pos()
                 rect = self.frameGeometry()
                 if not rect.contains(qpos):
-                    self._set_panel_open(False)
-                    if self._slash_open:
-                        self._hide_slash_menu()
+                    self._collapse_to_island()
         self._outside_mouse_was_down = down
+
+    def _collapse_to_island(self) -> None:
+        if self._slash_open:
+            self._hide_slash_menu()
+        if self._panel_open:
+            self._set_panel_open(False)
+        if self._composer_open:
+            self._set_composer_open(False)
+
+    def _set_composer_open(self, open_: bool) -> None:
+        self._composer_open = bool(open_)
+        if self._composer_open:
+            self._panel_opened_at = time.monotonic()
+            self._outside_mouse_was_down = win_native.is_mouse_button_down()
+            if not self._outside_click_timer.isActive():
+                self._outside_click_timer.start()
+        self._sync_island_chrome()
+        if self._composer_open:
+            self.input_box.setFocus()
+
+    def _sync_island_chrome(self) -> None:
+        expanded = self._composer_open or self._panel_open
+        self.island_caption.setVisible(not expanded)
+        self.type_btn.setVisible(not expanded)
+        self.input_box.setVisible(expanded)
+        self.mic_btn.setVisible(expanded)
+        self.screen_btn.setVisible(expanded)
+        self.primary_btn.setVisible(expanded)
+        if not expanded:
+            self.sub_pill.hide()
+            self._sub_visible = False
+        self._update_island_caption()
+        self._resize_window()
+
+    def _update_island_caption(self) -> None:
+        if self._live_caption_text:
+            txt = self._live_caption_text
+        elif self._state == "listening":
+            txt = "듣는 중..."
+        elif self._state == "running":
+            txt = self._base_sub_label or "처리 중..."
+        elif self._state == "done" and self._base_sub_label:
+            txt = self._base_sub_label
+        elif self._live_conv:
+            txt = "Velo · 듣는 중"
+        elif self.cfg.get("voice_always_wake", True):
+            txt = "헤이 벨로 대기"
+        else:
+            txt = "Velo"
+        if len(txt) > 38:
+            txt = txt[:37] + "…"
+        self.island_caption.setText(txt)
+
+    def _show_toast(self, text: str, elapsed: float = 0.0, ms: int = 4200) -> None:
+        if self._panel_open:
+            return
+        clean = re.sub(r"\s+", " ", re.sub(r"[`*_#>\[\]]+", "", (text or "")).strip())
+        if not clean:
+            return
+        if len(clean) > 115:
+            clean = clean[:114] + "…"
+        suffix = f"  ·  {elapsed:.1f}s" if elapsed and elapsed > 0.05 else ""
+        self.toast_label.setText(f"{clean}{suffix}")
+        self._toast_visible = True
+        self.toast_card.show()
+        self._resize_window()
+        self._toast_timer.start(max(1600, ms))
+
+    def _hide_toast(self) -> None:
+        if self._toast_visible:
+            self._toast_visible = False
+            self.toast_card.hide()
+            self._resize_window()
 
     # ---------------- UI Construction (Exact Skydive Pill + Subtitle + Popover) ----------------
 
@@ -817,66 +914,98 @@ class VeloDeskDesk(QtWidgets.QWidget):
         outer.setSpacing(6)
         outer.setAlignment(QtCore.Qt.AlignmentFlag.AlignHCenter | QtCore.Qt.AlignmentFlag.AlignTop)
 
-        # 1. Skydive Floating Pill Bar (compact, calm, pure monochrome)
+        # 1. Morphing Ambient Dynamic Island / On-Demand Composer Capsule
         self.pill = QtWidgets.QFrame()
         self.pill.setObjectName("skydivePill")
-        self.pill.setFixedSize(self.PILL_W, self.PILL_H)
+        self.pill.setFixedSize(self.ISLAND_IDLE_W, self.ISLAND_H)
         shadow = QtWidgets.QGraphicsDropShadowEffect(self.pill)
-        shadow.setBlurRadius(26)
-        shadow.setOffset(0, 8)
-        shadow.setColor(QtGui.QColor(0, 0, 0, 120))
+        shadow.setBlurRadius(24)
+        shadow.setOffset(0, 6)
+        shadow.setColor(QtGui.QColor(0, 0, 0, 125))
         self.pill.setGraphicsEffect(shadow)
 
         row = QtWidgets.QHBoxLayout(self.pill)
-        row.setContentsMargins(8, 6, 8, 6)
-        row.setSpacing(6)
+        row.setContentsMargins(6, 4, 8, 4)
+        row.setSpacing(5)
 
-        # Left: Signature Animated Waveform Pill Button
         self.wave_btn = SkydiveWaveformButton()
         row.addWidget(self.wave_btn)
 
-        # Center: Seamless ChatGPT / Skydive prompt input
+        self.island_caption = QtWidgets.QLabel("Velo · 듣는 중")
+        self.island_caption.setObjectName("islandCaption")
+        self.island_caption.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.island_caption.mousePressEvent = lambda _e: self._set_composer_open(True)
+        row.addWidget(self.island_caption, 1)
+
         self.input_box = CommandLineEdit()
         self.input_box.setObjectName("promptInput")
         self.input_box.setPlaceholderText("무엇이든 말하거나 입력하세요...")
+        self.input_box.hide()
         row.addWidget(self.input_box, 1)
 
-        # Right: Minimal Skydive icon controls (Mic · Screen/Mode · Primary Action · Expand · Close)
+        self.type_btn = QtWidgets.QPushButton()
+        self.type_btn.setObjectName("toolCircle")
+        self.type_btn.setFixedSize(28, 28)
+        self.type_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        row.addWidget(self.type_btn)
+
         self.mic_btn = QtWidgets.QPushButton()
         self.mic_btn.setObjectName("toolCircle")
-        self.mic_btn.setFixedSize(32, 32)
+        self.mic_btn.setFixedSize(30, 30)
         self.mic_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
-        self.mic_btn.setToolTip("음성 명령 (Ctrl+Alt+V)")
+        self.mic_btn.hide()
         row.addWidget(self.mic_btn)
 
         self.screen_btn = QtWidgets.QPushButton()
         self.screen_btn.setObjectName("toolCircle")
-        self.screen_btn.setFixedSize(32, 32)
+        self.screen_btn.setFixedSize(30, 30)
         self.screen_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
-        self.screen_btn.setToolTip("모드 및 AI 엔진 선택 (화면 제어 · 안내 · Browser Mesh)")
+        self.screen_btn.hide()
         row.addWidget(self.screen_btn)
 
         self.primary_btn = QtWidgets.QPushButton()
         self.primary_btn.setObjectName("primaryCircle")
-        self.primary_btn.setFixedSize(34, 34)
+        self.primary_btn.setFixedSize(32, 32)
         self.primary_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.primary_btn.hide()
         row.addWidget(self.primary_btn)
 
         self.expand_btn = QtWidgets.QPushButton()
         self.expand_btn.setObjectName("toolCircle")
-        self.expand_btn.setFixedSize(28, 28)
+        self.expand_btn.setFixedSize(26, 26)
         self.expand_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
-        self.expand_btn.setToolTip("대화 및 Browser Mesh 패널 열기/닫기")
         row.addWidget(self.expand_btn)
 
         self.close_btn = QtWidgets.QPushButton()
         self.close_btn.setObjectName("toolCircle")
-        self.close_btn.setFixedSize(28, 28)
+        self.close_btn.setFixedSize(26, 26)
         self.close_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
-        self.close_btn.setToolTip("최소화 (트레이에서 다시 열기 · Ctrl+Alt+Space)")
         row.addWidget(self.close_btn)
 
         outer.addWidget(self.pill, 0, QtCore.Qt.AlignmentFlag.AlignHCenter)
+
+        self.toast_card = QtWidgets.QFrame()
+        self.toast_card.setObjectName("toastCard")
+        self.toast_card.setFixedWidth(self.TOAST_W)
+        t_shadow = QtWidgets.QGraphicsDropShadowEffect(self.toast_card)
+        t_shadow.setBlurRadius(22)
+        t_shadow.setOffset(0, 6)
+        t_shadow.setColor(QtGui.QColor(0, 0, 0, 110))
+        self.toast_card.setGraphicsEffect(t_shadow)
+        t_lay = QtWidgets.QHBoxLayout(self.toast_card)
+        t_lay.setContentsMargins(14, 9, 10, 9)
+        t_lay.setSpacing(8)
+        self.toast_label = QtWidgets.QLabel("")
+        self.toast_label.setObjectName("toastLabel")
+        self.toast_label.setWordWrap(True)
+        t_lay.addWidget(self.toast_label, 1)
+        self.toast_more_btn = QtWidgets.QPushButton("기록 ›")
+        self.toast_more_btn.setObjectName("ghostSmall")
+        self.toast_more_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.toast_more_btn.clicked.connect(lambda: (self._hide_toast(), self._open_panel(tab=0)))
+        t_lay.addWidget(self.toast_more_btn, 0, QtCore.Qt.AlignmentFlag.AlignVCenter)
+        self.toast_card.hide()
+        outer.addWidget(self.toast_card, 0, QtCore.Qt.AlignmentFlag.AlignHCenter)
 
         # 2. Skydive Signature Subtle Centered Status Pill underneath
         self.sub_pill = QtWidgets.QFrame()
@@ -1344,6 +1473,7 @@ class VeloDeskDesk(QtWidgets.QWidget):
         self.input_box.navDown.connect(lambda: self._move_slash_selection(1))
         self.input_box.tabPressed.connect(self._accept_slash_selection)
         self.slash_list.itemClicked.connect(self._on_slash_item_clicked)
+        self.type_btn.clicked.connect(lambda: self._set_composer_open(True))
         self.mic_btn.clicked.connect(self._toggle_voice)
         self.screen_btn.clicked.connect(self._show_mode_engine_menu)
         self.primary_btn.clicked.connect(self._on_primary_click)
@@ -1413,6 +1543,8 @@ class VeloDeskDesk(QtWidgets.QWidget):
         self.screen_btn.setIcon(make_screen_icon(t["ink"], mode_dot, 17))
         self.screen_btn.setIconSize(QtCore.QSize(17, 17))
 
+        self.type_btn.setIcon(make_keyboard_icon(t["ink_muted"], 15))
+        self.type_btn.setIconSize(QtCore.QSize(15, 15))
         self.expand_btn.setIcon(make_chevron_icon(t["ink_muted"], self._panel_open, 15))
         self.expand_btn.setIconSize(QtCore.QSize(15, 15))
         self.close_btn.setIcon(make_close_icon(t["ink_muted"], 14))
@@ -1425,7 +1557,26 @@ class VeloDeskDesk(QtWidgets.QWidget):
             QFrame#skydivePill {{
                 background-color: {t["pill_bg"]};
                 border: 1px solid {t["pill_border"]};
+                border-radius: 22px;
+            }}
+            QFrame#skydivePill[expanded="true"] {{
                 border-radius: 26px;
+            }}
+            QLabel#islandCaption {{
+                color: {t["ink_strong"]};
+                font-size: 12.5px;
+                font-weight: 500;
+                padding: 0 4px;
+            }}
+            QFrame#toastCard {{
+                background-color: {t["panel_bg"]};
+                border: 1px solid {t["pill_border"]};
+                border-radius: 16px;
+            }}
+            QLabel#toastLabel {{
+                color: {t["ink"]};
+                font-size: 12.5px;
+                line-height: 1.45;
             }}
             QFrame#subPill {{
                 background-color: {t["sub_bg"]};
@@ -1486,18 +1637,19 @@ class VeloDeskDesk(QtWidgets.QWidget):
             QPushButton#toolCircle {{
                 background: transparent;
                 border: none;
-                border-radius: 16px;
+                border-radius: 13px;
             }}
             QPushButton#toolCircle:hover {{
                 background-color: {t["hover_bg"]};
             }}
             QPushButton#toolCircle[recording="true"] {{
                 background-color: #0EA5E9;
+                border-radius: 15px;
             }}
             QPushButton#primaryCircle {{
                 background-color: {t["primary_bg"]};
                 border: none;
-                border-radius: 17px;
+                border-radius: 16px;
             }}
             QPushButton#primaryCircle:hover {{
                 background-color: {t["primary_hover"]};
@@ -1648,15 +1800,37 @@ class VeloDeskDesk(QtWidgets.QWidget):
         self._render_chat_entries()
 
     def _resize_window(self) -> None:
-        w = max(self.PILL_W, self.PANEL_W) + self.PAD * 2
-        h = self.PILL_H + self.PAD * 2
-        if self._sub_visible:
+        expanded = self._composer_open or self._panel_open or self._slash_open
+        live_wide = bool(self._live_caption_text or self.runner.is_running or self._state in ("running", "guiding", "done", "error"))
+        pill_w = self.PILL_W if expanded else (self.ISLAND_LIVE_W if live_wide else self.ISLAND_IDLE_W)
+        pill_h = self.PILL_H if expanded else self.ISLAND_H
+        self.pill.setProperty("expanded", expanded)
+        self.pill.style().unpolish(self.pill)
+        self.pill.style().polish(self.pill)
+        self.pill.setFixedSize(pill_w, pill_h)
+
+        content_w = pill_w
+        if self._panel_open:
+            content_w = max(content_w, self.PANEL_W)
+        if self._toast_visible:
+            content_w = max(content_w, self.TOAST_W)
+        w = content_w + self.PAD * 2
+        h = pill_h + self.PAD * 2
+        if self._toast_visible:
+            self.toast_card.adjustSize()
+            h += max(40, self.toast_card.sizeHint().height()) + 6
+        if self._sub_visible and expanded:
             h += self.SUB_H + 6
         if self._slash_open:
             h += self.slash_list.height() + 6
         if self._panel_open:
             h += self.PANEL_H + 6
+
+        old_w = self.width()
+        cx = self.x() + old_w // 2
         self.setFixedSize(w, h)
+        if old_w > 0 and self.isVisible():
+            self.move(cx - w // 2, self.y())
 
     def _sync_mode_ui(self) -> None:
         m_title = next((m[1] for m in MODES if m[0] == self.mode), "화면 제어")
@@ -2342,6 +2516,7 @@ class VeloDeskDesk(QtWidgets.QWidget):
         t = THEMES[self.theme]
         self.expand_btn.setIcon(make_chevron_icon(t["ink_muted"], open_, 15))
         if open_:
+            self._hide_toast()
             self._panel_opened_at = time.monotonic()
             self._outside_mouse_was_down = win_native.is_mouse_button_down()
             self.panel.show()
@@ -2350,9 +2525,10 @@ class VeloDeskDesk(QtWidgets.QWidget):
             if self.pages.currentIndex() == 2:
                 self._refresh_mesh_panel()
         else:
-            self._outside_click_timer.stop()
+            if not self._composer_open:
+                self._outside_click_timer.stop()
             self.panel.hide()
-        self._resize_window()
+        self._sync_island_chrome()
 
     def _switch_tab(self, index: int) -> None:
         for i, b in enumerate(self.tab_btns):
