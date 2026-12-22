@@ -298,8 +298,8 @@ def evaluate_addressed_speech(
     if not has_wake and FILLER_ONLY_RE.match(raw):
         return FilterDecision(False, "", "짧은 추임새/잡음 무시", "layer1_noise", 0)
 
-    # Very quiet distant voice during continuous background listening (likely TV or another room)
-    if is_continuous and not has_wake and 0.0 < peak_level < 0.13 and len(raw) < 28:
+    # Very quiet distant voice during continuous background listening (calibrated for WinMM level = rms * 6.5)
+    if is_continuous and not has_wake and 0.0 < peak_level < 0.035 and len(raw) < 24:
         if not DIRECT_COMMAND_RE.search(raw):
             return FilterDecision(False, "", f"먼 거리 배경음 무시 (level={peak_level:.2f})", "layer1_distance", 0)
 

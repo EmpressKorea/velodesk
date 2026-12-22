@@ -232,8 +232,8 @@ class WakeWordListener:
                     self._silence_since = now
             sil_dur = (now - self._silence_since) if self._silence_since > 0.0 else 0.0
 
-            # Flush burst when speaker pauses (~0.38s silence) or clip reaches 2.6s
-            if (dur >= 0.35 and sil_dur >= 0.38) or dur >= 2.6:
+            # Flush burst when speaker pauses (~0.55s silence so "헤이 벨로" never splits!) or clip reaches 3.0s
+            if (dur >= 0.45 and sil_dur >= 0.55) or dur >= 3.0:
                 pcm = b"".join(self._burst_chunks)
                 self._burst_chunks.clear()
                 self._in_speech = False
