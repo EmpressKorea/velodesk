@@ -293,17 +293,17 @@ def evaluate_addressed_speech(
     if not smart_filter:
         return FilterDecision(True, cleaned or raw, "필터 꺼짐", "bypass", 0)
 
-    # ---------------- Layer 1: 0 ms Noise, Hallucination, Distance & Phone/Human Gate ----------------
-    if STT_HALLUCINATION_RE.match(raw):
+    # Guard against STT silence hallucinations (including comma-list prompt echoes)
+    if STT_HALLUCINATION_RE.match(raw) or raw.count(",") >= 6:
         return FilterDecision(False, "", "TV/자막 오인식 차단", "layer1_noise", 0)
 
     if not has_wake and FILLER_ONLY_RE.match(raw):
         return FilterDecision(False, "", "짧은 추임새/잡음 무시", "layer1_noise", 0)
 
-    # Very quiet distant voice during continuous background listening (calibrated for WinMM level = rms * 6.5)
-    if is_continuous and not has_wake and 0.0 < peak_level < 0.035 and len(raw) < 24:
-        if not DIRECT_COMMAND_RE.search(raw):
-            return FilterDecision(False, "", f"먼 거리 배경음 무시 (level={peak_level:.2f})", "layer1_distance", 0)
+    # Very quiet ambient / silence hallucination during continuous background listening
+    # (Measured on real desk mic: actual user speech is lv=0.14..0.55; silent hallucinations are lv<=0.06)
+    if is_continuous and not has_wake and 0.0 < peak_level < 0.075:
+        return FilterDecision(False, "", f"무음/배경 잡음 무시 (level={peak_level:.2f})", "layer1_distance", 0)
 
     # Explicit phone call / human-to-human greeting
     if not has_wake and EXTERNAL_HUMAN_RE.search(raw):

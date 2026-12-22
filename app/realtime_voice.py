@@ -311,7 +311,6 @@ class RealtimeVoiceSession:
                                 "transcription": {
                                     "model": "gpt-4o-mini-transcribe",
                                     "language": self._language,
-                                    "prompt": "티비, TV, 거실 티비, 구글 티비, 애플 티비, 유튜브, 넷플릭스, 디즈니플러스, 티빙, 쿠팡플레이, 클래식, 현악기, 피아노, 자막, 컴퓨터, 크롬, 벨로, 헤이 벨로, 오른쪽, 왼쪽, 확인, 뒤로.",
                                 },
                                 "turn_detection": {
                                     "type": "semantic_vad",
