@@ -82,9 +82,26 @@ def test_tv_control_parser() -> None:
     print("PASS test_tv_control_parser")
 
 
+def test_speech_filter_and_wake_word() -> None:
+    import speech_filter as sf
+    # External human-to-human speech & TV hallucinations blocked at 0ms
+    for blocked in ("시청해주셔서 감사합니다.", "여보세요 엄마 나 지금 집이야", "밥 먹었어?", "커피 마실래?", "음..."):
+        assert not sf.evaluate_addressed_speech(blocked, allow_local_llm=False).allow, blocked
+    # Direct commands & wake words pass cleanly
+    d = sf.evaluate_addressed_speech("헤이 벨로 유튜브 틀어줘", allow_local_llm=False)
+    assert d.allow and d.cleaned_text == "유튜브 틀어줘", d
+    # Wake word extraction ("헤이 벨로" / "Hey Vello")
+    assert sf.extract_wake_command("헤이 벨로") == ""
+    assert sf.extract_wake_command("Hey Vello") == ""
+    assert sf.extract_wake_command("헤이 벨로 거실 티비 켜줘") == "거실 티비 켜줘"
+    assert sf.extract_wake_command("그냥 옆 사람이랑 얘기 중") is None
+    print("PASS test_speech_filter_and_wake_word")
+
+
 if __name__ == "__main__":
     test_fast_actions_parser()
     test_multi_router_catalog_and_config()
     test_flow_json_schema()
     test_tv_control_parser()
+    test_speech_filter_and_wake_word()
     print("ALL VELODESK TESTS PASSED")

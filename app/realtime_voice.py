@@ -106,7 +106,12 @@ def _resample_pcm16(pcm_bytes: bytes, src_rate: int, dst_rate: int) -> np.ndarra
     return np.interp(x_new, x_old, arr).astype(np.float32)
 
 
-def transcribe_pcm_local(pcm_bytes: bytes, sample_rate: int = 16000, model_size: str = "tiny") -> str:
+def transcribe_pcm_local(
+    pcm_bytes: bytes,
+    sample_rate: int = 16000,
+    model_size: str = "tiny",
+    initial_prompt: str = "",
+) -> str:
     """Fast in-RAM local faster-whisper decode (~180-250 ms, zero temp files)."""
     if not pcm_bytes or len(pcm_bytes) < 1600:
         return ""
@@ -123,15 +128,17 @@ def transcribe_pcm_local(pcm_bytes: bytes, sample_rate: int = 16000, model_size:
         hi = min(audio.size, int(nz[-1]) + pad)
         audio = audio[lo:hi]
     model = _get_local_whisper(model_size)
-    segments, _ = model.transcribe(
-        audio,
-        language="ko",
-        beam_size=1,
-        best_of=1,
-        vad_filter=False,
-        condition_on_previous_text=False,
-        without_timestamps=True,
-    )
+    kwargs = {
+        "language": "ko",
+        "beam_size": 1,
+        "best_of": 1,
+        "vad_filter": False,
+        "condition_on_previous_text": False,
+        "without_timestamps": True,
+    }
+    if initial_prompt:
+        kwargs["initial_prompt"] = initial_prompt
+    segments, _ = model.transcribe(audio, **kwargs)
     return " ".join(s.text.strip() for s in segments if s.text.strip()).strip()
 
 

@@ -28,14 +28,17 @@ import engine_bridge
 import fast_actions
 import multi_router
 import realtime_voice
+import speech_filter
 import velodesk_engine
 import voice_engine
+import wake_listener
 import win_native
 
 SLASH_COMMANDS: list[tuple[str, str]] = [
     ("/read", "현재 화면 읽고 핵심 요약"),
     ("/translate", "클립보드 또는 화면 텍스트 즉시 번역"),
-    ("/yt ", "유튜브 영상 초고속 검색·재생"),
+    ("/yt ", "PC 유튜브 영상 초고속 검색·재생"),
+    ("/tv ", "스마트 TV 자동 탐색·유튜브·넷플릭스·검색·전후좌우 리모컨"),
     ("/bench", "Rust + C++20 AVX2 실시간 속도 벤치마크"),
     ("/snap", "화면 캡처 + 컨트롤 마킹 + OCR"),
     ("/shot", "현재 화면 캡처 (Set-of-Mark)"),
@@ -128,6 +131,9 @@ def load_settings() -> dict:
         "voice_auto_run": True,
         "voice_realtime": True,
         "voice_tts": True,
+        "voice_filter_external": True,
+        "voice_wake_word_only": False,
+        "voice_always_wake": True,
         "live_conversation": False,
         "whisper_model": "tiny",
         "show_aura": True,
@@ -546,6 +552,8 @@ class SignalBridge(QtCore.QObject):
     voicePartial = QtCore.Signal(str)
     voiceStatus = QtCore.Signal(str)
     voiceTranscribed = QtCore.Signal(str, str)
+    speechFilterDone = QtCore.Signal(bool, str, str)
+    wakeWordDetected = QtCore.Signal(str)
     doubleEscPressed = QtCore.Signal()
     relistenRequested = QtCore.Signal()
 
@@ -612,6 +620,7 @@ class VeloDeskDesk(QtWidgets.QWidget):
         self._rt_voice: Optional[realtime_voice.RealtimeVoiceSession] = None
         self._voice_heard_speech = False
         self._voice_silence_since = 0.0
+        self._voice_peak_level = 0.0
         self._last_input_was_voice = False
         self._silent_this_turn = False
         self._live_conv = False
@@ -677,6 +686,14 @@ class VeloDeskDesk(QtWidgets.QWidget):
         velodesk_engine.warmup_connection_async()
         realtime_voice.warmup_local_whisper_async(str(self.cfg.get("whisper_model", "tiny")))
 
+        self.wake_listener = wake_listener.WakeWordListener(
+            on_wake=lambda cmd: self.signals.wakeWordDetected.emit(cmd),
+            is_busy=lambda: bool(self._recording or self.speaker.is_speaking or self._live_conv),
+            model_size=str(self.cfg.get("whisper_model", "tiny")),
+        )
+        if self.cfg.get("voice_always_wake", True):
+            QtCore.QTimer.singleShot(1200, self.wake_listener.start)
+
     def showEvent(self, event: QtGui.QShowEvent) -> None:
         super().showEvent(event)
         hwnd = int(self.winId())
@@ -689,6 +706,8 @@ class VeloDeskDesk(QtWidgets.QWidget):
         for hk in (HOTKEY_SUMMON, HOTKEY_VOICE, HOTKEY_STOP, HOTKEY_LIVE_CHAT):
             win_native.unregister_hotkey(hwnd, hk)
         self.esc_watcher.stop()
+        if hasattr(self, "wake_listener"):
+            self.wake_listener.stop()
         self.speaker.stop()
         self.runner.stop()
         self.aura.close()
@@ -1261,6 +1280,21 @@ class VeloDeskDesk(QtWidgets.QWidget):
         self.chk_live_conv.toggled.connect(self._set_live_conv)
         lay.addWidget(self.chk_live_conv)
 
+        self.chk_voice_filter = QtWidgets.QCheckBox("외부 대화 자동 차단 (TV·전화·옆 사람 대화 무시 · 무료 로컬 AI 판별)")
+        self.chk_voice_filter.setChecked(bool(self.cfg.get("voice_filter_external", True)))
+        self.chk_voice_filter.toggled.connect(self._on_voice_filter_toggled)
+        lay.addWidget(self.chk_voice_filter)
+
+        self.chk_wake_only = QtWidgets.QCheckBox("호출어 전용 모드 ('벨로야' / '비서야'로 부를 때만 반응)")
+        self.chk_wake_only.setChecked(bool(self.cfg.get("voice_wake_word_only", False)))
+        self.chk_wake_only.toggled.connect(self._on_wake_only_toggled)
+        lay.addWidget(self.chk_wake_only)
+
+        self.chk_always_wake = QtWidgets.QCheckBox("항상 대기 호출어 ('헤이 벨로' / 'Hey Vello' 부르면 자동으로 대화 시작)")
+        self.chk_always_wake.setChecked(bool(self.cfg.get("voice_always_wake", True)))
+        self.chk_always_wake.toggled.connect(self._on_always_wake_toggled)
+        lay.addWidget(self.chk_always_wake)
+
         row = QtWidgets.QHBoxLayout()
         row.setSpacing(8)
         for label, fn in [
@@ -1333,6 +1367,8 @@ class VeloDeskDesk(QtWidgets.QWidget):
         self.signals.voicePartial.connect(self._on_voice_partial)
         self.signals.voiceStatus.connect(self._on_voice_status)
         self.signals.voiceTranscribed.connect(self._on_voice_transcribed)
+        self.signals.speechFilterDone.connect(self._on_speech_filter_done)
+        self.signals.wakeWordDetected.connect(self._on_wake_word_detected)
         self.signals.doubleEscPressed.connect(self._on_double_esc)
         self.signals.relistenRequested.connect(self._on_relisten_requested)
 
@@ -1915,6 +1951,9 @@ class VeloDeskDesk(QtWidgets.QWidget):
         if self._silent_this_turn:
             self.speaker.stop()
             self._last_input_was_voice = False
+            if self._live_conv:
+                self._set_live_conv(False)
+            self._sync_wake_listener()
             return
 
         if self._last_input_was_voice and summary and summary != "중지됨":
@@ -1939,6 +1978,7 @@ class VeloDeskDesk(QtWidgets.QWidget):
         if self._panel_open:
             self._set_panel_open(False)
         self.hide()
+        self._sync_wake_listener()
 
     def hideEvent(self, event: QtGui.QHideEvent) -> None:
         if self._live_conv:
@@ -1948,10 +1988,42 @@ class VeloDeskDesk(QtWidgets.QWidget):
         if self._recording:
             self._stop_voice(run_transcribe=False)
         super().hideEvent(event)
+        self._sync_wake_listener()
+
+    def _sync_wake_listener(self) -> None:
+        if not hasattr(self, "wake_listener"):
+            return
+        if not self.cfg.get("voice_always_wake", True):
+            self.wake_listener.stop()
+            return
+        if self._recording or self._live_conv or self.speaker.is_speaking:
+            self.wake_listener.pause()
+        else:
+            if not self.wake_listener.is_running:
+                self.wake_listener.start()
+            else:
+                self.wake_listener.resume()
+
+    def _on_wake_word_detected(self, trailing_cmd: str) -> None:
+        if hasattr(self, "wake_listener"):
+            self.wake_listener.pause()
+        self.summon(focus_input=False)
+        if not self._panel_open:
+            self._open_panel(tab=0)
+        if not self._live_conv:
+            self._set_live_conv(True)
+        self.speaker.stop()
+        wake_listener.play_wake_chime()
+        cmd = (trailing_cmd or "").strip()
+        if cmd:
+            self._execute_text(cmd, from_voice=True)
+        else:
+            QtCore.QTimer.singleShot(210, self._start_voice)
 
     def _reset_after_done(self) -> None:
         if not self.runner.is_running and not self._recording and not self._external_active:
             self._set_visual_state("idle", "")
+        self._sync_wake_listener()
 
     def _toggle_voice(self) -> None:
         if self._recording:
@@ -1968,10 +2040,15 @@ class VeloDeskDesk(QtWidgets.QWidget):
             return
         # Instant barge-in: stop any ongoing spoken TTS reply immediately when user starts speaking
         self.speaker.stop()
+        if hasattr(self, "wake_listener"):
+            self.wake_listener.pause()
+        if self.cfg.get("voice_filter_external", True):
+            speech_filter.warmup_async()
         use_rt = bool(self.cfg.get("voice_realtime", True)) and bool(realtime_voice.load_openai_api_key())
         model_sz = str(self.cfg.get("whisper_model", "tiny"))
         self._voice_heard_speech = False
         self._voice_silence_since = 0.0
+        self._voice_peak_level = 0.0
         self._rt_voice = None
 
         if use_rt:
@@ -2059,6 +2136,8 @@ class VeloDeskDesk(QtWidgets.QWidget):
     def _on_audio_level(self, level: float) -> None:
         self.wave_btn.set_audio_level(level)
         self.aura.set_audio_level(level)
+        if self._recording and level > self._voice_peak_level:
+            self._voice_peak_level = float(level)
         # Local offline mode auto end-of-speech VAD (hands-free like Skydive!)
         if self._recording and self._rt_voice is None:
             now = time.monotonic()
@@ -2098,14 +2177,54 @@ class VeloDeskDesk(QtWidgets.QWidget):
             return
         if not text:
             self._set_visual_state("idle", "")
+            if self._live_conv and self.isVisible():
+                QtCore.QTimer.singleShot(250, self._on_relisten_requested)
+            return
+
+        smart_flt = bool(self.cfg.get("voice_filter_external", True))
+        wake_only = bool(self.cfg.get("voice_wake_word_only", False))
+        peak_lv = float(self._voice_peak_level)
+        last_ai = str(self._last_ai_text or "")
+        is_cont = bool(self._live_conv)
+
+        def _run_filter() -> None:
+            dec = speech_filter.evaluate_addressed_speech(
+                text,
+                last_ai_text=last_ai,
+                peak_level=peak_lv,
+                is_continuous=is_cont,
+                smart_filter=smart_flt,
+                wake_word_only=wake_only,
+            )
+            self.signals.speechFilterDone.emit(dec.allow, dec.cleaned_text, dec.reason)
+
+        threading.Thread(target=_run_filter, name="velodesk-speech-filter", daemon=True).start()
+
+    def _on_speech_filter_done(self, allow: bool, cleaned_text: str, reason: str) -> None:
+        if not self.isVisible():
+            self._set_visual_state("idle", "")
+            return
+        if not allow:
+            self.input_box.clear()
+            self._set_visual_state("idle", "")
+            self.sub_label.setText(f"외부 대화 무시됨 · {reason}")
+            self.sub_dot.setStyleSheet("color: #6B7280; font-size: 10px;")
+            self.sub_hint.setVisible(False)
+            self.sub_stop.setVisible(False)
+            self._sub_visible = True
+            self.sub_pill.show()
+            self._resize_window()
+            self._done_reset_timer.start(1400)
+            if self._live_conv and self.isVisible() and not self._recording:
+                QtCore.QTimer.singleShot(260, self._on_relisten_requested)
             return
         if self.cfg.get("voice_auto_run", True):
-            self.input_box.push_history(text)
+            self.input_box.push_history(cleaned_text)
             save_history(self.input_box._history)
             self.input_box.clear()
-            self._execute_text(text, from_voice=True)
+            self._execute_text(cleaned_text, from_voice=True)
         else:
-            self.input_box.setText(text)
+            self.input_box.setText(cleaned_text)
             self.input_box.setFocus()
             self._set_visual_state("idle", "")
 
@@ -2570,6 +2689,19 @@ class VeloDeskDesk(QtWidgets.QWidget):
         save_settings(self.cfg)
         if not checked:
             self.speaker.stop()
+
+    def _on_voice_filter_toggled(self, checked: bool) -> None:
+        self.cfg["voice_filter_external"] = bool(checked)
+        save_settings(self.cfg)
+
+    def _on_wake_only_toggled(self, checked: bool) -> None:
+        self.cfg["voice_wake_word_only"] = bool(checked)
+        save_settings(self.cfg)
+
+    def _on_always_wake_toggled(self, checked: bool) -> None:
+        self.cfg["voice_always_wake"] = bool(checked)
+        save_settings(self.cfg)
+        self._sync_wake_listener()
 
     def _set_live_conv(self, checked: bool) -> None:
         self._live_conv = bool(checked)
