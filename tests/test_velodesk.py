@@ -316,6 +316,50 @@ def test_desk_agc_github_stt_and_prompt_echo_guard() -> None:
     print("PASS test_desk_agc_github_stt_and_prompt_echo_guard")
 
 
+def test_owner_chrome_shopping_routing_and_payment_guard():
+    import fast_actions
+    import owner_chrome
+    import velodesk_engine
+
+    # Multi-step shopping / browsing / checkout instructions must defer to AI chrome_control (never truncated to bare launch)
+    for phrase in (
+        "쿠팡에서 nvme 1테라 싸고 쓸만 한거 찾아줘",
+        "크롬 열고 쿠팡에서 1테라 nvme 찾아줘",
+        "여기서 찾아 보여줘",
+        "쿠팡 들어가서 장바구니 담고 결제까지 보여줘",
+        "이거 장바구니 담아줘",
+        "1번 장바구니 담아줘",
+        "두 번째 거 담아줘",
+        "세 번째 거 장바구니 넣어줘",
+        "결제해줘",
+        "결제까지 해줘",
+        "어느 거 추천하는지 화면에 동그라미 그려가면서 설명해줘",
+        "이거를 우리 시스템에 달수 있을까",
+    ):
+        assert fast_actions.parse_fast_intent(phrase) is None, f"Should defer to AI: {phrase}"
+
+    # Single-step '크롬 열어줘' and '쿠팡 열어줘' still fast-path (and execute via owner_chrome 9222)
+    ch = fast_actions.parse_fast_intent("크롬 열어줘")
+    assert ch and ch["kind"] == "launch_app" and ch["app"] == "chrome"
+    cp = fast_actions.parse_fast_intent("쿠팡 열어줘")
+    assert cp and cp["kind"] == "open_url" and "coupang.com" in cp["url"]
+
+    # chrome_control and system_hardware_info tools are registered in act mode
+    tool_names = [t["function"]["name"] for t in velodesk_engine._build_tools("act")]
+    assert "chrome_control" in tool_names
+    assert "system_hardware_info" in tool_names
+
+    import system_hardware
+    hw = system_hardware.inspect_hardware()
+    assert hw.get("ok") and hw["motherboard"]["model"] and hw["storage"]["disks"]
+
+    # Payment safety regex blocks final charge on checkout URLs while allowing '장바구니 담기' / '바로구매' on product pages
+    assert owner_chrome._CHECKOUT_URL_RE.search("https://checkout.coupang.com/checkout")
+    assert owner_chrome._FINAL_PAY_BTN_RE.search("208,500원 결제하기")
+    assert not owner_chrome._CHECKOUT_URL_RE.search("https://www.coupang.com/vp/products/9055633277")
+    print("PASS test_owner_chrome_shopping_routing_and_payment_guard")
+
+
 if __name__ == "__main__":
     test_fast_actions_parser()
     test_multi_router_catalog_and_config()
@@ -328,4 +372,5 @@ if __name__ == "__main__":
     test_workspace_memory_indexing_and_redaction()
     test_verified_success_only_learning()
     test_desk_agc_github_stt_and_prompt_echo_guard()
+    test_owner_chrome_shopping_routing_and_payment_guard()
     print("ALL VELODESK TESTS PASSED")

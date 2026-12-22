@@ -397,6 +397,28 @@ def search_web_fast(query: str, lang: str = "ko", limit: int = 6) -> list[dict[s
         pass
     if not items:
         try:
+            r_lite = _get_client().get(
+                f"https://lite.duckduckgo.com/lite/?q={urllib.parse.quote_plus(q)}",
+                headers=_BROWSER_HEADERS,
+                timeout=6.0,
+            )
+            lbody = r_lite.text
+            links = re.findall(r'<a[^>]+class="result-link"[^>]+href="([^"]+)"[^>]*>([\s\S]*?)</a>', lbody, re.I)
+            snips = re.findall(r'<td[^>]+class="result-snippet"[^>]*>([\s\S]*?)</td>', lbody, re.I)
+            for idx, (u_raw, t_raw) in enumerate(links):
+                u = _html.unescape(u_raw)
+                um = re.search(r"uddg=([^&]+)", u)
+                url = urllib.parse.unquote(um.group(1)) if um else u
+                title = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", _html.unescape(t_raw))).strip()
+                sn = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", _html.unescape(snips[idx]))).strip() if idx < len(snips) else ""
+                if title and url.startswith("http"):
+                    items.append({"title": title[:140], "url": url, "snippet": sn[:240]})
+                    if len(items) >= limit:
+                        return items
+        except Exception:
+            pass
+    if not items:
+        try:
             hl = "ko&gl=KR&ceid=KR:ko" if lang.startswith("ko") else "en-US&gl=US&ceid=US:en"
             r2 = _get_client().get(
                 f"https://news.google.com/rss/search?q={urllib.parse.quote_plus(q)}&hl={hl}",
@@ -524,8 +546,70 @@ def _build_tools(mode: str) -> list[dict]:
         {
             "type": "function",
             "function": {
+                "name": "chrome_control",
+                "description": (
+                    "PRIMARY interactive live browser controller for the owner's REAL debug Chrome (port 9222, logged-in profile with saved cookies/shipping/cart!). "
+                    "ALWAYS use chrome_control whenever the user asks to browse, search, compare, shop, click, add to cart, or reach checkout on ANY website "
+                    "(e.g., 쿠팡, 네이버 쇼핑, 아마존, 다나와, G마켓, 11번가, 무신사, 구글, 깃허브, etc.) OR says '여기서 찾아 보여줘 / 크롬에서 찾아줘 / 직접 들어가서 / 클릭해서 / 장바구니 담아줘 / 결제까지 해줘'. "
+                    "NEVER just use headless web_search and chat in text when the user expects you to visibly open Chrome and click/browse! "
+                    "Workflow: (1) open/ensure (opens owner's debug Chrome on 9222 and navigates to URL, returning `[ref]` elements & `products` list), "
+                    "(2) type (clicks search box visibly, types Korean/English text, submits & returns live product cards), "
+                    "(3) click (scrolls visibly, flashes click ring, dispatches trusted mouse click, auto-switches to newly opened product tabs on Coupang!), "
+                    "(4) scroll/snapshot/tabs/switch_tab/back. "
+                    "For shopping/cart/checkout: "
+                    "(a) When user says '이거 장바구니 담아줘' / '1번 담아줘' / '빨간 동그라미 담아줘': resolve '이거'/'1번' to the #1 circled/recommended item from `annotated_items` or history, click that product card (auto-switches to product tab), then click `장바구니 담기` and verify cart confirmation! "
+                    "(b) When user says '결제해줘' / '결제까지 해줘' / '바로 구매해줘': click `바로구매` (on product page) or open cart (`장바구니 가기`) -> click `구매하기` -> on the checkout screen (`주문/결제`), pass `confirm_final_pay=true` to click `결제하기` when the user EXPLICITLY commanded payment ('결제해줘'/'결제까지'). If the user only asked to show checkout without ordering payment, keep `confirm_final_pay=false` so chrome_control highlights `결제하기` and pauses for confirmation. If a payment PIN/password/biometric prompt appears, stop immediately and ask the user to enter it."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["ensure", "open", "search", "snapshot", "click", "type", "annotate", "clear_annotations", "scroll", "tabs", "switch_tab", "back", "forward", "reload"],
+                        },
+                        "url": {"type": "string"},
+                        "ref": {"type": "integer"},
+                        "pick_rank": {"type": "integer"},
+                        "text": {"type": "string"},
+                        "selector": {"type": "string"},
+                        "value": {"type": "string"},
+                        "submit": {"type": "boolean", "default": True},
+                        "annotations": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "ref": {"type": "integer"},
+                        "pick_rank": {"type": "integer"},
+                                    "text": {"type": "string"},
+                                    "shape": {"type": "string", "enum": ["circle", "box"], "default": "circle"},
+                                    "color": {"type": "string", "enum": ["rose", "cyan", "gold", "emerald", "violet"], "default": "rose"},
+                                    "badge": {"type": "string"},
+                                    "note": {"type": "string"},
+                                },
+                            },
+                        },
+                        "summary_title": {"type": "string"},
+                        "summary_text": {"type": "string"},
+                        "duration_ms": {"type": "integer", "default": 30000},
+                        "direction": {"type": "string", "enum": ["down", "up", "top", "bottom"], "default": "down"},
+                        "amount": {"type": "integer", "default": 650},
+                        "tab_id": {"type": "string"},
+                        "new_tab": {"type": "boolean", "default": False},
+                        "confirm_final_pay": {"type": "boolean", "default": False},
+                    },
+                    "required": ["action"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
                 "name": "web_search",
-                "description": "Fast live web search (~400 ms) for news, facts, weather, links, or documentation.",
+                "description": (
+                    "Quick headless web fact lookup (~400 ms) ONLY for general Q&A, news, definitions, or quick facts when the user does NOT ask to browse/shop/show in Chrome. "
+                    "Do NOT use web_search as a lazy substitute for chrome_control when the user asks to find products on Coupang/shopping sites or says '여기서 찾아 보여줘'!"
+                ),
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -585,13 +669,33 @@ def _build_tools(mode: str) -> list[dict]:
             "function": {
                 "name": "desktop_act",
                 "description": (
-                    "Execute a batch of native desktop actions (click, double_click, type, press, scroll, drag, wait, invoke, set_value, focus, open) via opensky act. "
-                    "Prefer element/name/text targets over pixel coordinates."
+                    "Execute a batch of native desktop actions via opensky act. "
+                    "EVERY step object MUST include an `action` field (NOT `type`!). "
+                    "For websites inside Chrome, prefer `chrome_control` instead of pixel clicking!"
                 ),
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "steps": {"type": "array", "items": {"type": "object"}},
+                        "steps": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "action": {"type": "string", "enum": ["click", "double_click", "right_click", "move", "type", "press", "scroll", "drag", "wait", "invoke", "set_value", "focus", "open"]},
+                                    "x": {"type": "number"},
+                                    "y": {"type": "number"},
+                                    "element": {"type": "integer"},
+                                    "name": {"type": "string"},
+                                    "text": {"type": "string"},
+                                    "keys": {"type": "string"},
+                                    "window": {"type": "string"},
+                                    "ms": {"type": "integer"},
+                                    "dy": {"type": "integer"},
+                                    "submit": {"type": "boolean"},
+                                },
+                                "required": ["action"],
+                            },
+                        },
                         "coords": {"type": "string", "enum": ["image", "pixels", "units"], "default": "image"},
                     },
                     "required": ["steps"],
@@ -761,6 +865,23 @@ def _build_tools(mode: str) -> list[dict]:
         {
             "type": "function",
             "function": {
+                "name": "system_hardware_info",
+                "description": (
+                    "Inspect THIS PC's live hardware specs (~400 ms, cached): exact motherboard model, CPU, GPU + real VRAM, "
+                    "RAM DDR type & used/free slots, installed NVMe/SATA SSD/HDD counts & models, and disk free space. "
+                    "ALWAYS call this FIRST whenever the user asks whether a product/part fits or is compatible with their PC/system!"
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "force_refresh": {"type": "boolean", "default": False},
+                    },
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
                 "name": "workspace_lookup",
                 "description": (
                     "Inspect the user's configured local workspace projects, apps, games, plugins, docs, "
@@ -825,6 +946,10 @@ def _build_tools(mode: str) -> list[dict]:
 
 
 def _friendly_step_label(name: str, args: dict) -> str:
+    if name == "chrome_control":
+        act = str(args.get("action") or "snapshot")
+        detail = str(args.get("url") or args.get("value") or args.get("text") or (f"동그라미 {args['pick_rank']}번" if args.get("pick_rank") is not None else (f"#{args['ref']}" if args.get("ref") is not None else "")))
+        return f"Chrome · {act}{(' ' + detail[:28]) if detail else ''}"
     if name == "youtube_search":
         return f"YouTube 검색 · {args.get('query', '')[:30]}"
     if name == "web_search":
@@ -864,6 +989,8 @@ def _friendly_step_label(name: str, args: dict) -> str:
         return f"스마트 TV · {act}{(' ' + extra) if extra else ''}"
     if name == "recall_memory":
         return f"검증 기억 조회 · {args.get('query') or args.get('action', 'search')}"
+    if name == "system_hardware_info":
+        return "내 PC 하드웨어·슬롯 분석"
     if name == "workspace_lookup":
         act = str(args.get("action") or "summary")
         tgt = str(args.get("project") or args.get("query") or "")
@@ -923,6 +1050,30 @@ def _execute_tool(
             }, ensure_ascii=False), None
         return json.dumps({"ok": True, "played": None, "videos": vids[:5]}, ensure_ascii=False), None
 
+    if name == "chrome_control":
+        import owner_chrome
+        res = owner_chrome.execute_chrome_action(
+            action=str(args.get("action") or "snapshot"),
+            url=str(args.get("url") or ""),
+            ref=(int(args["ref"]) if args.get("ref") is not None else None),
+            pick_rank=(int(args["pick_rank"]) if args.get("pick_rank") is not None else None),
+            text=str(args.get("text") or ""),
+            selector=str(args.get("selector") or ""),
+            value=str(args.get("value") or ""),
+            submit=bool(args.get("submit", True)),
+            direction=str(args.get("direction") or "down"),
+            amount=int(args.get("amount") or 650),
+            tab_id=str(args.get("tab_id") or ""),
+            new_tab=bool(args.get("new_tab", False)),
+            confirm_final_pay=bool(args.get("confirm_final_pay", False)),
+            annotations=args.get("annotations") if isinstance(args.get("annotations"), list) else None,
+            summary_title=str(args.get("summary_title") or ""),
+            summary_text=str(args.get("summary_text") or ""),
+            duration_ms=int(args.get("duration_ms") if args.get("duration_ms") is not None else 30000),
+            on_screenshot=on_screenshot,
+        )
+        return json.dumps(res, ensure_ascii=False)[:4800], None
+
     if name == "web_search":
         items = search_web_fast(str(args.get("query") or ""), lang=str(args.get("lang") or "ko"), limit=6)
         return json.dumps({"ok": bool(items), "results": items}, ensure_ascii=False), None
@@ -934,11 +1085,20 @@ def _execute_tool(
         if args.get("use_mesh"):
             rc, out, err = _run_opensky(["browser", "desk", "open", url], timeout=45)
             return json.dumps({"ok": rc == 0, "url": url, "output": (out or err)[:600]}, ensure_ascii=False), None
+        import owner_chrome
+        res = owner_chrome.ensure_chrome_running(focus=True, url=url)
+        if res.get("ok"):
+            return json.dumps({"ok": True, "opened": url, "browser": "owner_chrome_9222", **res}, ensure_ascii=False), None
         webbrowser.open_new_tab(url)
         return json.dumps({"ok": True, "opened": url, "browser": "default (Chrome)"}, ensure_ascii=False), None
 
     if name == "launch_app":
         app = str(args.get("app") or "").strip()
+        if app.lower() in ("chrome", "chrome.exe", "크롬", "구글 크롬", "google chrome") and not args.get("args"):
+            import owner_chrome
+            res = owner_chrome.ensure_chrome_running(focus=True)
+            if res.get("ok"):
+                return json.dumps(res, ensure_ascii=False), None
         cmd = ["launch", app]
         if args.get("args"):
             cmd.extend(["--args", str(args["args"])])
@@ -955,7 +1115,15 @@ def _execute_tool(
         return json.dumps({"ok": bool(b64), "meta": meta[:900]}, ensure_ascii=False), b64
 
     if name == "desktop_act":
-        steps = args.get("steps") or []
+        raw_steps = args.get("steps") or []
+        steps = []
+        for s in raw_steps:
+            if not isinstance(s, dict):
+                continue
+            ns = dict(s)
+            if "action" not in ns and "type" in ns:
+                ns["action"] = ns.pop("type")
+            steps.append(ns)
         coords = str(args.get("coords") or "image")
         flag = {"image": "--image", "pixels": "--pixels", "units": "--units"}.get(coords, "--image")
         rc, out, err = _run_opensky(["act", json.dumps(steps, ensure_ascii=False), flag], timeout=35)
@@ -1073,6 +1241,11 @@ def _execute_tool(
         )
         return json.dumps(res, ensure_ascii=False)[:2800], None
 
+    if name == "system_hardware_info":
+        import system_hardware
+        res = system_hardware.inspect_hardware(force_refresh=bool(args.get("force_refresh", False)))
+        return json.dumps(res, ensure_ascii=False)[:3600], None
+
     if name == "workspace_lookup":
         import workspace_memory
         res = workspace_memory.execute_workspace_action(
@@ -1120,7 +1293,16 @@ def _system_prompt(mode: str, desktop_ctx: str, steer_from: str = "") -> str:
             "CORE RULES:\n"
             "1) SELF-VERIFY & AUTO-REPAIR: Always check tool outputs (`ok`, `after_foreground`, `playback_verify.verified_loaded`). "
             "If an action failed, loaded the wrong tab, or didn't produce the expected state, IMMEDIATELY diagnose & fix it (try another target/video or inspect via desktop_screenshot/desktop_ocr). NEVER falsely claim an action succeeded if verification says false!\n"
-            "2) SEARCH WHEN UNCERTAIN: Whenever you don't know a fact, recent release, error fix, app setting, or link, call web_search immediately instead of guessing.\n"
+            "2) LIVE VISUAL CHROME BROWSING & SHOPPING FIRST (CRITICAL — DO NOT JUST CHAT!): "
+            "Whenever the user asks to find, compare, browse, buy, add to cart, or check out products on a specific site (쿠팡, 네이버 쇼핑, 아마존, 다나와, G마켓, 11번가, 무신사 등) "
+            "OR says '여기서 찾아 보여줘', '크롬에서 찾아줘', '직접 들어가서 보여줘', '클릭해서 보여줘', '장바구니 담아줘', '결제까지 해줘', "
+            "you MUST call **`chrome_control`** to ACTUALLY open/focus the owner's real debug Chrome (port 9222), navigate to the site, visibly type into the search box, sort/scroll real listings, click into the best product page, and visibly perform every requested step (add to cart `장바구니 담기`, open cart, click `구매하기` to reach the checkout screen) right in front of the user! "
+            "NEVER lazily answer with headless `web_search` text chat when the user wants you to browse or show it in Chrome! "
+            "ON-SCREEN VISUAL CIRCLES & WRITTEN EXPLANATIONS: Whenever you recommend/compare products on a webpage OR the user asks to circle/mark/write on screen (`동그라미 그려서`, `화면에 표시해줘`, `글 써서 설명해줘`, `어느 거 추천해`), FIRST call `chrome_control(action='snapshot')` if you don't already have the current page's exact `[ref]` IDs, then call `chrome_control(action='annotate', annotations=[{'ref': <exact_ref>, 'shape':'circle', 'color':'rose', 'badge':'★ 1순위 추천', 'note':'...'}], summary_title='...', summary_text='...')` and verify `marked_count >= 1`! This draws colored-pencil circles (`fill=none`) around the exact product cards AND writes lecture-style colored-pencil Korean explanations right on the webpage (or use `desktop_annotate` for native non-Chrome apps)! "
+            "PC HARDWARE COMPATIBILITY & REQUIRED PARTS WORKFLOW: Whenever the user asks '이거 우리 시스템에 달 수 있을까?' / '내 컴에 호환돼?' / '필요한 장비 찾아줘': "
+            "(1) Call `system_hardware_info()` FIRST to read the exact motherboard model, installed NVMe/SATA drives, RAM slots used/total, CPU, GPU! "
+            "(2) Call `web_search` on the exact motherboard model to confirm total M.2/PCIe/SATA slots vs occupied drives! "
+            "(3) Clearly explain compatibility and IMMEDIATELY search Coupang for the exact REQUIRED adapter/part via `chrome_control(action='search', value='<needed part>')`, inspect the results, and draw colored-pencil circles (`fill=none`) + Korean lecture notes right on the best-value required parts on screen!\n"
             "3) CONVERSATIONAL CONTEXT & DISCOURSE CONTINUITY (HIGHEST PRIORITY): "
             "Always read `[CONVERSATION & ENVIRONMENT STATE]` and the `[Executed: ...]` action log in prior turns BEFORE choosing any tool. "
             "Resolve omitted subjects, pronouns, and follow-up refinements (`그거`, `이거`, `저거`, `방금 거`, `아까 거`, `다른 거`, `한국어로`, `바이올린으로`, `찾아줘`, `틀어줘`, `바꿔줘`, `이전으로`, `다음 거`, `볼륨`, `자막`, `꺼줘`, `거기다 적어줘`, `그 폴더 열어줘`) against the active conversation focus (device, app, media, or workspace project). "
@@ -1129,7 +1311,13 @@ def _system_prompt(mode: str, desktop_ctx: str, steer_from: str = "") -> str:
             "- Only default YouTube playback to PC Chrome (`youtube_search(auto_play=true)`) when the user asks for PC or when the conversation is NOT currently focused on Smart TV. "
             "- When the user refers to earlier sessions or habits (`아까 아침에 들던 거`, `어제 보던 영상`, `저번에`, `자주 듣던`), call `recall_memory` to retrieve verified past successes immediately! "
             "Use a natural Korean query + lang='ko' unless English is explicitly requested.\n"
-            "4) DESKTOP SPEED: Batch steps in desktop_act or desktop_script; prefer element/name/text over pixel guessing. Never enter passwords or make payments.\n"
+            "4) DESKTOP SPEED, CART & PAYMENT EXECUTION: Use `chrome_control` for all web clicks/typing/shopping inside Chrome (it works reliably on logged-in sites with visible click feedback). "
+            "For native Windows apps, batch steps in `desktop_act` (always use `action` key!) or `desktop_script`. "
+            "Never type raw passwords or payment PINs (use `ek_login` for saved logins, and if a Coupay/card PIN or biometric prompt pops up, stop and ask the user to enter it). "
+            "SHOPPING FLOW: "
+            "- '첫 번째 거 / 두 번째 거 / 세 번째 거 / N번 / 빨간·파란·주황·보라 동그라미 담아줘' (or '이거 담아줘' = 1번): check `[Currently circled items on Chrome]` in context -> call `chrome_control(action='click', pick_rank=N)` to open that exact circled product page (auto-switches to the product tab!) -> call `chrome_control(action='click', text='장바구니 담기')` -> verify cart confirmation! NEVER route 'N번째 거 담아줘/결제해줘' to Smart TV! "
+            "- 'N번째 거 결제해줘' / '결제해줘' / '결제까지 해줘': open the product if on search page (`pick_rank=N`), click `바로구매` (or cart `장바구니 가기` -> `구매하기`) AND because the user explicitly commanded payment, click `결제하기` with `confirm_final_pay=true` (stopping immediately if a PIN/password/2FA screen appears). "
+            "- If the user only said '결제 화면만 보여줘' (without '결제해줘'), keep `confirm_final_pay=false` so it pauses & highlights `결제하기` on the checkout screen!\n"
             "5) SMART TV & MULTI-IP REMOTE DEVICES: Use `smart_tv_control` for TVs (`티비/TV/거실/구글티비/애플티비`). "
             "TV UI RULE: TV rows are HORIZONTAL (left->right): '바로 오른쪽 거 / 오른쪽 거 틀어봐' = `['right','ok']`, 2nd item = `['right','ok']`, 3rd item = `['right','right','ok']`, Nth item = `['right']*(N-1)+['ok']` (NEVER use `down` unless user says 아래/밑/내려/다음 줄!). "
             "TV SELECTION/BACK/HOME RULE: '지금 선택돼 있는 거 틀어줘/풀어줘' = `smart_tv_control(action='navigate', keys=['ok'])`! "
@@ -1229,7 +1417,7 @@ def run_turbo_turn(
     on_screenshot: Optional[Callable[[str], None]],
     steer_from: str = "",
     prompt_override: Optional[str] = None,
-    max_turns: int = 6,
+    max_turns: int = 18,
 ) -> tuple[bool, str]:
     """Run a streaming Skydive Turbo turn via direct OpenAI API.
     Returns (ok, final_text_or_error). Raises RuntimeError on API/quota failure so caller can fallback."""

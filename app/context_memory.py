@@ -160,6 +160,30 @@ def summarize_tool_execution(fn_name: str, fn_args: dict[str, Any], result_text:
         rec["summary"] = f"PC Chrome YouTube {'play' if played else 'search'} '{title[:60]}'" + ("" if ok else " (FAILED)")
         return rec
 
+    if fn_name == "chrome_control":
+        act = str(fn_args.get("action") or "snapshot")
+        title = str(data.get("title") or "")
+        url = str(data.get("url") or fn_args.get("url") or "")
+        clicked = str(data.get("clicked") or fn_args.get("text") or "")
+        typed = str(data.get("typed") or fn_args.get("value") or "")
+        rec["target"] = "pc"
+        rec["app"] = "PC Chrome (9222)"
+        if act == "annotate" and isinstance(data.get("marked"), list) and data["marked"]:
+            bits = []
+            for m in data["marked"][:4]:
+                rk = m.get("rank", "")
+                ref_i = m.get("ref", "")
+                itxt = str(m.get("item_text") or m.get("badge") or "")[:36]
+                bits.append(f"#{rk}(ref={ref_i},{m.get('color','')}) {itxt}")
+            joined = " | ".join(bits)
+            rec["entity"] = joined[:120]
+            rec["summary"] = f"PC Chrome annotate: {joined[:140]}"
+            return rec
+        rec["entity"] = (clicked or typed or title or url)[:100]
+        detail = clicked or typed or url[:60] or title[:50]
+        rec["summary"] = f"PC Chrome {act}" + (f" '{detail[:60]}'" if detail else "")
+        return rec
+
     if fn_name == "open_url":
         u = str(fn_args.get("url") or "")
         rec["target"] = "pc"
@@ -828,6 +852,19 @@ class ConversationMemory:
         if desktop_ctx:
             compact_pc = " / ".join(ln.strip() for ln in desktop_ctx.splitlines() if ln.strip())
             lines.append(f"- PC Desktop windows (separate from Smart TV): {compact_pc[:360]}")
+
+        try:
+            import owner_chrome
+            ann_items = owner_chrome.get_annotated_items()
+            if ann_items:
+                lines.append("- Currently circled items on Chrome (for '첫 번째 거/두 번째 거/N번/색깔 담아줘·결제해줘'):")
+                for a in ann_items[:6]:
+                    lines.append(
+                        f"  * {a.get('rank')}번 ({a.get('color_ko') or a.get('color')}, ref={a.get('ref')}): "
+                        f"{a.get('badge', '')} — {str(a.get('item_text', ''))[:65]}"
+                    )
+        except Exception:
+            pass
 
         learned = self.store.build_learned_summary(max_chars=420)
         if learned:

@@ -247,7 +247,19 @@ def replace_or_open_youtube(url: str) -> dict[str, Any]:
                 "url": url,
             }
 
-    # 3. No YouTube tab open yet -> open cleanly in a new tab
+    # 3. No YouTube tab open yet -> open cleanly in the owner's debug Chrome (port 9222) if available
+    try:
+        import owner_chrome
+        res = owner_chrome.ensure_chrome_running(focus=True, url=url)
+        if res.get("ok"):
+            return {
+                "ok": True,
+                "mode": "opened_new_tab_owner_chrome",
+                "closed_duplicates": closed_dups,
+                "url": url,
+            }
+    except Exception:
+        pass
     webbrowser.open_new_tab(url)
     return {
         "ok": True,

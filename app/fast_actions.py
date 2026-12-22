@@ -126,6 +126,15 @@ SITE_ALIASES: dict[str, tuple[str, str]] = {
     "넷플릭스": ("Netflix", "https://www.netflix.com"),
     "넷플": ("Netflix", "https://www.netflix.com"),
     "netflix": ("Netflix", "https://www.netflix.com"),
+    "쿠팡": ("Coupang", "https://www.coupang.com"),
+    "coupang": ("Coupang", "https://www.coupang.com"),
+    "네이버 쇼핑": ("Naver Shopping", "https://shopping.naver.com"),
+    "네이버쇼핑": ("Naver Shopping", "https://shopping.naver.com"),
+    "다나와": ("Danawa", "https://www.danawa.com"),
+    "아마존": ("Amazon", "https://www.amazon.com"),
+    "amazon": ("Amazon", "https://www.amazon.com"),
+    "지마켓": ("Gmarket", "https://www.gmarket.co.kr"),
+    "11번가": ("11st", "https://www.11st.co.kr"),
 }
 
 # Semantic qualifiers on YouTube play requests that benefit from AI curation (Skydive Turbo ~1.5s)
@@ -148,8 +157,10 @@ STOP_CONVERSATION_RE = re.compile(
 # Multi-step connectors — if present, let the full AI agent plan instead of fast-pathing!
 MULTI_STEP_HINTS = (
     "하고", "해서", "한 다음", "후에", "그리고", "다음에", "찾아서", "눌러서",
+    "열고", "켜고", "들어가서", "클릭", "담아", "장바구니", "결제", "주문", "구매", "찾아 보여", "열어 보여",
+    "동그라미", "추천", "설명해", "글도", "글 써", "적어",
     "작성해", "보내줘", "정리해", "비교해", "분석해", "수정해", "만들어",
-    "and then", "after that", "then ", "fill ", "submit ",
+    "and then", "after that", "then ", "fill ", "submit ", "add to cart", "checkout",
 )
 
 
@@ -460,6 +471,12 @@ def execute_fast_intent(intent: dict, on_screenshot: Optional[Callable[[str], No
         if app.endswith(":"):
             os.startfile(app)  # Windows URI like ms-settings:
             return True, f"{intent['display']}을(를) 열었습니다.", "step"
+        if app.lower() in ("chrome", "chrome.exe"):
+            import owner_chrome
+            res = owner_chrome.ensure_chrome_running(focus=True)
+            if res.get("ok"):
+                how = "디버그 모드(9222)로 실행" if res.get("launched") else "열려 있는 내 크롬(9222)을 앞으로 가져왔습니다"
+                return True, f"내 크롬을 {how}.", "step"
         rc, out, err = _run_opensky_quick(["launch", app], timeout=15)
         if rc == 0:
             return True, f"{intent['display']}을(를) 실행했습니다.", "step"
@@ -470,6 +487,10 @@ def execute_fast_intent(intent: dict, on_screenshot: Optional[Callable[[str], No
         if intent.get("use_mesh"):
             rc, out, err = _run_opensky_quick(["browser", "desk", "open", url], timeout=45)
             return rc == 0, (f"Browser Mesh에서 열었습니다: {intent['label']}" if rc == 0 else (err or out)), "mesh"
+        import owner_chrome
+        res = owner_chrome.ensure_chrome_running(focus=True, url=url)
+        if res.get("ok"):
+            return True, f"내 크롬에서 {intent['label']} 페이지를 열었습니다.", "step"
         webbrowser.open(url)
         return True, f"{intent['label']} 페이지를 열었습니다.", "step"
 
