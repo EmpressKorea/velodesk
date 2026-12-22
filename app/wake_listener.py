@@ -24,7 +24,8 @@ import speech_filter
 import win_native
 
 _SAMPLE_RATE = 16000
-_INITIAL_PROMPT = "헤이 벨로, 헤이 밸로, Hey Vello, Hey Velo, 벨로야, 밸로야, 비서야"
+_INITIAL_PROMPT = "헤이 벨로, 헤이 밸로, Hey Velo"
+_MIN_WAKE_PEAK_RMS = 0.0115
 
 _WINMM = None
 if os.name == "nt":
@@ -217,9 +218,9 @@ class WakeWordListener:
         if now - self._last_trigger_at < 2.0:
             return
 
-        # Adaptive speech onset threshold: works reliably from 40cm-1.5m desk distance!
-        start_thr = max(0.0042, min(0.025, self._noise_floor * 3.8))
-        keep_thr = max(0.0026, min(0.015, self._noise_floor * 2.2))
+        # Adaptive speech onset threshold: filters quiet distant TV/room chatter (<0.0115) while catching desk '헤이 벨로'
+        start_thr = max(_MIN_WAKE_PEAK_RMS, min(0.032, self._noise_floor * 3.8))
+        keep_thr = max(0.0055, min(0.018, self._noise_floor * 2.2))
 
         if not self._in_speech:
             # Smoothly track ambient room noise floor while quiet
@@ -267,6 +268,7 @@ class WakeWordListener:
             now = time.monotonic()
             with self._lock:
                 if self._enabled and not self._paused and not self._is_busy():
+                    # Self-healing mic watchdog: detect dead thread, winmm error, sleep/wake or audiodg reset!
                     if self._mic is not None:
                         stalled = self._mic.is_stalled(6.0) or (
                             self._last_chunk_at > 0.0 and (now - self._last_chunk_at) > 7.5
@@ -286,6 +288,8 @@ class WakeWordListener:
                 pcm = self._pending_pcm
                 self._pending_pcm = None
             if not pcm or self._paused or self._is_busy():
+                continue
+            if self._burst_peak_rms < _MIN_WAKE_PEAK_RMS:
                 continue
             try:
                 text = realtime_voice.transcribe_pcm_local(

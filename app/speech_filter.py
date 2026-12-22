@@ -32,17 +32,30 @@ WAKE_WORD_RE = re.compile(
     re.I,
 )
 
-# Strict wake-word trigger for hands-free background "Hey Vello" activation
+# Strict wake-word trigger for hands-free background "Hey Vello" activation.
+# Deliberately excludes standalone "비서야", "Velo, Velo", and "에이 별로" which Whisper
+# hallucinates on quiet TV/room speech and normal Korean conversation.
 WAKE_TRIGGER_RE = re.compile(
     r"(?:"
-    r"(?:헤이|해이|에이|hey|hi|ok|okay)\s*(?:벨로\s*데스크|밸로\s*데스크|벨로우|밸로우|벨로야|밸로야|벨로|밸로|벨라|밸라|별로|블루|멜로|펠로|펠로우|베로|발로|델로|옐로|젤로|velodesk|vello|velo|bello|bella|below|bellow|fellow|mellow|yellow|vero)|"
-    r"(?:vello|velo|벨로|밸로)\s*[,!]?\s*(?:vello|velo|벨로|밸로)|"
-    r"벨로\s*데스크|밸로\s*데스크|벨로야|밸로야|벨로우|밸로우|비서야|velodesk"
+    r"(?:헤이|해이|hey|hi|ok|okay)\s*(?:벨로\s*데스크|밸로\s*데스크|벨로우|밸로우|벨로야|밸로야|벨로|밸로|벨라|밸라|멜로|펠로|펠로우|베로|발로|velodesk|vello|velo|bello|bellow|fellow|mellow|vero)|"
+    r"벨로\s*데스크|밸로\s*데스크|벨로야|밸로야|velodesk"
     r")",
     re.I,
 )
 
 WAKE_ANYWHERE_RE = WAKE_TRIGGER_RE
+
+# Explicit dismissal / return-to-standby phrases -> immediately sleep continuous listening
+# back to '헤이 벨로' wake-word-only mode instead of staying open during human conversation.
+DISMISS_SLEEP_RE = re.compile(
+    r"(?:"
+    r"너한테\s*말한\s*게\s*아니|너한테\s*한\s*말\s*아니|네가\s*아니|너\s*부른\s*(?:게|거)\s*아니|"
+    r"부른\s*(?:게|거)\s*아니|너한테\s*말하는\s*거\s*아니|끼어들지\s*마|말하지\s*마|"
+    r"조용히\s*(?:해|있어)|잠시\s*대기|대기\s*모드|대기해|쉬고\s*있어|가만히\s*있어|그만\s*말해|"
+    r"not\s+talking\s+to\s+you|wasn't\s+talking\s+to\s+you|didn't\s+call\s+you|be\s+quiet|go\s+to\s+sleep"
+    r")",
+    re.I,
+)
 
 # Whisper / STT hallucinations commonly produced from TV audio, music, or silence
 STT_HALLUCINATION_RE = re.compile(
@@ -201,10 +214,12 @@ def _ask_local_ai_addressed(text: str, last_ai_text: str = "") -> Optional[bool]
         "a phone call, or TV/YouTube dialogue (NO).\n"
         f"{ws_hint}"
         "IMPORTANT:\n"
-        "- Corrections, cancellations, complaints, or follow-ups about the computer, TV, YouTube, browser, or what the AI just did "
-        "(e.g., '컴퓨터에서 들으면 안 돼', '컴퓨터 꺼놓고', '그거 말고', '지금 선택돼 있는 거 풀어줘', '작동을 안 하네', '아니 그거 말고') are ALWAYS YES!\n"
-        "- Any mention of the user's apps, games, stores, engines, builds, or coding/work tasks is ALWAYS YES!\n"
-        "- Only output NO when the speaker is clearly talking to another human (personal chat, dinner/errands, phone call) or TV/video dialogue.\n"
+        "- Corrections, cancellations, or follow-ups about the computer, TV, YouTube, browser, or what the AI just did "
+        "(e.g., '컴퓨터에서 들으면 안 돼', '컴퓨터 꺼놓고', '그거 말고', '지금 선택돼 있는 거 풀어줘', '작동을 안 하네') are YES.\n"
+        "- Any explicit mention of the user's apps, games, stores, engines, builds, or coding/work tasks is YES.\n"
+        "- Side conversation between family/people in the room, complaining about someone/something in general "
+        "(e.g., '똑같은 얘기를 계속...', '너한테 말한 게 아니야', casual commentary, fragments in another language, TV dialogue) is ALWAYS NO.\n"
+        "- When genuinely ambiguous in continuous room listening, prefer NO so you do not interrupt human conversations.\n"
         "Output ONLY a single word: YES or NO."
     )
     user_msg = (
@@ -258,6 +273,24 @@ def extract_wake_command(text: str) -> Optional[str]:
     return after
 
 
+def _looks_like_tts_echo(raw: str, last_ai_text: str) -> bool:
+    """Detect when the mic picked up VeloDesk's own spoken TTS reply right after finishing."""
+    if not raw or not last_ai_text:
+        return False
+    norm_r = re.sub(r"[^0-9A-Za-z가-힣]+", "", raw.lower())
+    norm_a = re.sub(r"[^0-9A-Za-z가-힣]+", "", last_ai_text.lower())
+    if len(norm_r) < 8 or len(norm_a) < 8:
+        return False
+    if norm_r in norm_a:
+        return True
+    shingles_r = {norm_r[i:i + 3] for i in range(len(norm_r) - 2)}
+    shingles_a = {norm_a[i:i + 3] for i in range(len(norm_a) - 2)}
+    if not shingles_r:
+        return False
+    overlap = len(shingles_r & shingles_a) / float(len(shingles_r))
+    return overlap >= 0.42
+
+
 def _looks_like_pending_pin(text: str, last_ai_text: str) -> bool:
     if not last_ai_text:
         return False
@@ -283,9 +316,20 @@ def evaluate_addressed_speech(
     if not raw:
         return FilterDecision(False, "", "빈 음성", "layer1_noise", 0)
 
+    # Explicit dismissal ("너한테 말한 게 아니야", "조용히 해", "대기해") immediately sleeps continuous mode
+    if DISMISS_SLEEP_RE.search(raw):
+        return FilterDecision(False, "", "대기 모드로 복귀", "layer1_sleep", 0)
+
     # Stop phrase ALWAYS passes immediately so user can halt anytime
     if STOP_CMD_RE.match(raw):
         return FilterDecision(True, raw, "종료 명령", "layer2_direct", 0)
+
+    # Guard against STT silence hallucinations and own TTS echo even on direct turns
+    if STT_HALLUCINATION_RE.match(raw) or raw.count(",") >= 6:
+        return FilterDecision(False, "", "TV/자막 오인식 차단", "layer1_noise", 0)
+
+    if _looks_like_tts_echo(raw, last_ai_text):
+        return FilterDecision(False, "", "자체 음성 에코 차단", "layer1_echo", 0)
 
     # Check wake word (and strip prefix if present)
     has_wake = bool(WAKE_WORD_RE.match(raw) or WAKE_ANYWHERE_RE.search(raw))
@@ -300,14 +344,10 @@ def evaluate_addressed_speech(
             return FilterDecision(True, cleaned, "호출어 확인", "wake_gate", 0)
         if _looks_like_pending_pin(raw, last_ai_text):
             return FilterDecision(True, raw, "페어링 코드 응답", "wake_gate", 0)
-        return FilterDecision(False, "", "호출어('벨로야'/'비서야') 없음", "wake_gate", 0)
+        return FilterDecision(False, "", "호출어('벨로야'/'헤이 벨로') 없음", "wake_gate", 0)
 
     if not smart_filter:
         return FilterDecision(True, cleaned or raw, "필터 꺼짐", "bypass", 0)
-
-    # Guard against STT silence hallucinations (including comma-list prompt echoes)
-    if STT_HALLUCINATION_RE.match(raw) or raw.count(",") >= 6:
-        return FilterDecision(False, "", "TV/자막 오인식 차단", "layer1_noise", 0)
 
     if not has_wake and FILLER_ONLY_RE.match(raw):
         return FilterDecision(False, "", "짧은 추임새/잡음 무시", "layer1_noise", 0)
@@ -334,6 +374,7 @@ def evaluate_addressed_speech(
     if DIRECT_QUESTION_RE.search(raw):
         return FilterDecision(True, raw, "AI 질문 인식", "layer2_direct", 0)
 
+    # Dynamic workspace vocabulary (0 ms): mentioning any of the user's apps/games/sites/engines passes immediately!
     try:
         import workspace_memory
         raw_low = raw.lower()

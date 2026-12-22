@@ -177,14 +177,14 @@ class RealtimeVoiceSession:
         on_status: Optional[Callable[[str], None]] = None,
         language: str = "ko",
         fallback_model: str = "tiny",
-        idle_timeout_s: float = 90.0,
+        idle_timeout_s: float = 18.0,
     ):
         self._on_partial = on_partial
         self._on_final = on_final
         self._on_status = on_status
         self._language = language
         self._fallback_model = fallback_model
-        self._idle_timeout_s = max(15.0, float(idle_timeout_s))
+        self._idle_timeout_s = max(8.0, float(idle_timeout_s))
 
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._queue: Optional[asyncio.Queue] = None
@@ -274,6 +274,8 @@ class RealtimeVoiceSession:
     def _fallback_local_decode(self) -> None:
         if self._final_emitted:
             return
+        # If the WebSocket closed while sitting completely idle (zero speech detected & not committed),
+        # never waste CPU decoding ambient silence — return immediately so caller can recover/sleep cleanly!
         if self._connected and not self._speech_started and not self._committed:
             self._emit_final_once("", "idle_disconnect")
             return
