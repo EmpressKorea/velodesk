@@ -800,6 +800,27 @@ _SEARCH_SITE_URLS: dict[str, str] = {
     "11번가": "https://search.11st.co.kr/Search.tmall?kwd={q}",
     "musinsa": "https://www.musinsa.com/search/goods?keyword={q}",
     "무신사": "https://www.musinsa.com/search/goods?keyword={q}",
+    "ssg": "https://www.ssg.com/search.ssg?target=all&query={q}",
+    "쓱닷컴": "https://www.ssg.com/search.ssg?target=all&query={q}",
+    "신세계몰": "https://www.ssg.com/search.ssg?target=all&query={q}",
+    "lotteon": "https://www.lotteon.com/search/search/search.ecn?render=search&platform=pc&q={q}",
+    "롯데온": "https://www.lotteon.com/search/search/search.ecn?render=search&platform=pc&q={q}",
+    "oliveyoung": "https://www.oliveyoung.co.kr/store/search/getSearchMain.do?query={q}",
+    "올리브영": "https://www.oliveyoung.co.kr/store/search/getSearchMain.do?query={q}",
+    "29cm": "https://search.29cm.co.kr/?keyword={q}",
+    "wconcept": "https://www.wconcept.co.kr/Search?kwd={q}",
+    "더블유컨셉": "https://www.wconcept.co.kr/Search?kwd={q}",
+    "kurly": "https://www.kurly.com/search?sword={q}",
+    "컬리": "https://www.kurly.com/search?sword={q}",
+    "마켓컬리": "https://www.kurly.com/search?sword={q}",
+    "todayhouse": "https://ohou.se/search/index?query={q}",
+    "오늘의집": "https://ohou.se/search/index?query={q}",
+    "boribori": "https://www.boribori.co.kr/search?keyword={q}",
+    "보리보리": "https://www.boribori.co.kr/search?keyword={q}",
+    "kream": "https://kream.co.kr/search?keyword={q}",
+    "크림": "https://kream.co.kr/search?keyword={q}",
+    "zigzag": "https://zigzag.kr/search?keyword={q}",
+    "지그재그": "https://zigzag.kr/search?keyword={q}",
     "google": "https://www.google.com/search?q={q}",
     "구글": "https://www.google.com/search?q={q}",
     "naver": "https://search.naver.com/search.naver?query={q}",
@@ -807,6 +828,81 @@ _SEARCH_SITE_URLS: dict[str, str] = {
     "youtube": "https://www.youtube.com/results?search_query={q}",
     "유튜브": "https://www.youtube.com/results?search_query={q}",
 }
+
+
+_SITE_HOMEPAGES: dict[str, str] = {
+    "halfclub": "https://www.halfclub.com/home",
+    "하프클럽": "https://www.halfclub.com/home",
+    "하프": "https://www.halfclub.com/home",
+}
+
+
+def _resolve_search_target(site: str, query: str, current_url: str = "") -> tuple[str, str, str]:
+    """Determine how `action='search'` should execute WITHOUT ever silently hijacking to Coupang!
+    Returns (mode, target_or_url, cleaned_query):
+      - ('url', full_search_url, clean_q): navigate to known site's search URL
+      - ('open_then_type', homepage_url, clean_q): open SPA site homepage (or reuse tab) then type in its search box
+      - ('in_page', current_host, clean_q): search INSIDE the currently open website's search box
+      - ('error', error_message, clean_q): unknown site -> tell caller to open official site + type
+    """
+    q = (query or "").strip()
+    site_raw = (site or "").strip().lower()
+
+    # If LLM accidentally wrote Google 'site:example.com ...' operator into a site search, extract domain!
+    m_site_op = re.search(r"\bsite:([a-z0-9.-]+\.[a-z]{2,})\b", q, re.I)
+    if m_site_op:
+        dom = m_site_op.group(1).lower().removeprefix("www.")
+        q = re.sub(r"\bsite:[a-z0-9.-]+\.[a-z]{2,}\b", "", q, flags=re.I).strip()
+        if not site_raw:
+            site_raw = dom.split(".")[0]
+
+    # Auto-detect Korean site name embedded inside query when site was omitted (e.g. '하프클럽 남성 패딩')
+    if not site_raw:
+        for k in ("하프클럽", "halfclub", "무신사", "musinsa", "올리브영", "쓱닷컴", "롯데온", "다나와", "네이버쇼핑", "지마켓", "11번가", "오늘의집", "마켓컬리", "컬리", "크림", "지그재그", "쿠팡"):
+            if k in q.lower():
+                site_raw = k
+                q = re.sub(re.escape(k), "", q, flags=re.I).strip() or q
+                break
+
+    cur_host = urllib.parse.urlparse(current_url or "").netloc.lower().removeprefix("www.")
+    is_real_page = bool(cur_host) and not cur_host.startswith(("newtab", "extensions")) and "google." not in cur_host
+
+    # 1. Explicit 'current'/'this' OR omitted site while already on a non-blank site -> search INSIDE current site!
+    if site_raw in ("", "current", "this", "현재", "여기"):
+        if is_real_page:
+            cur_base = cur_host.split(".")[0]
+            if cur_base in _SEARCH_SITE_URLS:
+                return ("url", _SEARCH_SITE_URLS[cur_base].format(q=urllib.parse.quote_plus(q)), q)
+            return ("in_page", cur_host, q)
+        return ("url", _SEARCH_SITE_URLS["coupang"].format(q=urllib.parse.quote_plus(q)), q)
+
+    # 2. SPA sites that require in-page search box (e.g. Halfclub)
+    base_key = site_raw.removeprefix("https://").removeprefix("http://").removeprefix("www.").split("/")[0].split(".")[0]
+    for cand in (site_raw, base_key):
+        if cand in _SITE_HOMEPAGES:
+            hp = _SITE_HOMEPAGES[cand]
+            hp_host = urllib.parse.urlparse(hp).netloc.lower().removeprefix("www.")
+            if is_real_page and hp_host in cur_host:
+                return ("in_page", cur_host, q)
+            return ("open_then_type", hp, q)
+
+    # 3. Known registered site template (exact or base domain match)
+    for cand in (site_raw, base_key):
+        if cand in _SEARCH_SITE_URLS:
+            return ("url", _SEARCH_SITE_URLS[cand].format(q=urllib.parse.quote_plus(q)), q)
+
+    # 4. Unknown site that matches the currently open tab -> search INSIDE that site's own search bar!
+    if is_real_page and (base_key in cur_host or cur_host.split(".")[0] in site_raw):
+        return ("in_page", cur_host, q)
+
+    # 5. Unknown external site -> NEVER silently hijack to Coupang!
+    return (
+        "error",
+        f"'{site}'는 전용 검색 URL이 등록되어 있지 않습니다. 쿠팡이나 구글로 우회하지 말고, "
+        f"먼저 chrome_control(action='open', url='https://www.<도메인>')으로 해당 공식 사이트에 직접 들어간 뒤 "
+        f"chrome_control(action='type', value='{q}', submit=True)으로 사이트 내부 검색창에서 검색하세요.",
+        q,
+    )
 
 _COLOR_ALIASES: dict[str, tuple[str, ...]] = {
     "red": ("red", "rose", "빨강", "빨간", "붉은", "분홍", "핑크"),
@@ -1116,11 +1212,31 @@ def execute_chrome_action(
         ens = ensure_chrome_running(focus=True)
         if not ens.get("ok"):
             return ens
-        enc = urllib.parse.quote_plus(q)
-        site_key = (site or "coupang").strip().lower()
-        tmpl = _SEARCH_SITE_URLS.get(site_key) or _SEARCH_SITE_URLS["coupang"]
-        target_url = tmpl.format(q=enc)
-        return execute_chrome_action("open", url=target_url, tab_id=tab_id, new_tab=new_tab, on_screenshot=on_screenshot)
+        pg_cur = _resolve_page(tab_id)
+        cur_url = str((pg_cur or {}).get("url") or "")
+        mode, target, clean_q = _resolve_search_target(site, q, current_url=cur_url)
+        if mode == "error":
+            return {"ok": False, "error": target}
+        if mode == "open_then_type":
+            open_res = execute_chrome_action("open", url=target, tab_id=tab_id, new_tab=new_tab, on_screenshot=on_screenshot)
+            if not open_res.get("ok"):
+                return open_res
+            return execute_chrome_action(
+                "type",
+                value=clean_q,
+                submit=True,
+                tab_id=str(open_res.get("tab_id") or tab_id),
+                on_screenshot=on_screenshot,
+            )
+        if mode == "in_page":
+            return execute_chrome_action(
+                "type",
+                value=clean_q,
+                submit=True,
+                tab_id=(pg_cur["id"] if pg_cur else tab_id),
+                on_screenshot=on_screenshot,
+            )
+        return execute_chrome_action("open", url=target, tab_id=tab_id, new_tab=new_tab, on_screenshot=on_screenshot)
 
     if act in ("open", "navigate", "goto"):
         if not url:
@@ -1401,7 +1517,11 @@ def execute_chrome_action(
             # If caller didn't pass ref/selector/text, auto-target the primary visible search box!
             eff_sel = selector
             if ref is None and not text and not eff_sel:
-                eff_sel = 'input[name="q"], input[type="search"], input[placeholder*="검색"], input[type="text"]'
+                eff_sel = (
+                    'input[type="search"], input[name*="keyword" i], input[name*="search" i], '
+                    'input[name="q"], input[id*="search" i], input[class*="search" i], '
+                    'input[placeholder*="검색"], input[placeholder*="찾"], input[aria-label*="검색"], input[type="text"]'
+                )
             loc_raw = cdp.eval_js(_locate_element_js(ref, text, eff_sel), timeout=6.0)
             loc = json.loads(loc_raw) if isinstance(loc_raw, str) else {}
             if not loc.get("found"):

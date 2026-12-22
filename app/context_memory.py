@@ -723,11 +723,14 @@ class ConversationMemory:
         self.store.handle_incoming_feedback(u, now_ts=now_ts)
         _ep_id, status = self.store.insert_episode(u, a, act_list, had_error=had_error, now_ts=now_ts)
 
+        clean_asst = re.sub(r"^\s*\[Executed:[^\]]*\]\s*", "", a).strip()
+        ts_val = float(now_ts) if now_ts is not None else time.time()
         with self._lock:
             self._turns.append({
-                "ts": time.strftime("%H:%M:%S"),
+                "ts": time.strftime("%H:%M:%S", time.localtime(ts_val)),
+                "wall_ts": ts_val,
                 "user": redact_secrets(u)[:360],
-                "assistant": redact_secrets(a)[:480],
+                "assistant": redact_secrets(clean_asst)[:480],
                 "actions": [
                     {
                         "tool": str(x.get("tool") or ""),
@@ -770,8 +773,9 @@ class ConversationMemory:
     def build_history_messages(
         self,
         fallback_history: Optional[list[dict[str, str]]] = None,
-        max_turns: int = 40,
-        max_chars: int = 16000,
+        max_turns: int = 10,
+        max_chars: int = 4500,
+        max_gap_s: float = 1200.0,
     ) -> list[dict[str, str]]:
         with self._lock:
             turns = list(self._turns[-max_turns:])
@@ -785,13 +789,34 @@ class ConversationMemory:
                     msgs.append({"role": "assistant", "content": h["assistant"]})
             return msgs
 
+        def _turn_ts(t: dict[str, Any]) -> Optional[float]:
+            if t.get("wall_ts"):
+                return float(t["wall_ts"])
+            s = str(t.get("ts") or "")
+            if len(s) == 8 and s[2] == ":" and s[5] == ":":
+                try:
+                    hh, mm, ss = int(s[:2]), int(s[3:5]), int(s[6:8])
+                    return float(hh * 3600 + mm * 60 + ss)
+                except Exception:
+                    return None
+            return None
+
         pairs: list[list[dict[str, str]]] = []
         used = 0
+        prev_ts: Optional[float] = None
         for t in reversed(turns):
+            cur_ts = _turn_ts(t)
+            if pairs and prev_ts is not None and cur_ts is not None:
+                gap = prev_ts - cur_ts
+                if gap < 0:
+                    gap += 86400.0
+                if gap > max_gap_s:
+                    break
+            prev_ts = cur_ts
             pair: list[dict[str, str]] = []
             u = t.get("user") or ""
             acts = [a["summary"] for a in (t.get("actions") or []) if a.get("summary")]
-            asst = t.get("assistant") or ""
+            asst = re.sub(r"^\s*\[Executed:[^\]]*\]\s*", "", str(t.get("assistant") or "")).strip()
             if acts:
                 asst = f"[Executed: {' ; '.join(acts)}]\n{asst}".strip()
             cost = len(u) + len(asst)
@@ -857,7 +882,7 @@ class ConversationMemory:
         if st["focus_project"]:
             lines.append(f"- Last discussed workspace project: {st['focus_project']}")
         if st["recent_entities"]:
-            lines.append("- Recently mentioned items/topics: " + " · ".join(st["recent_entities"][-6:]))
+            lines.append("- Recently mentioned items/topics: " + " · ".join(st["recent_entities"][-4:]))
 
         if desktop_ctx:
             compact_pc = " / ".join(ln.strip() for ln in desktop_ctx.splitlines() if ln.strip())
@@ -865,7 +890,11 @@ class ConversationMemory:
 
         try:
             import owner_chrome
-            ann_items = owner_chrome.get_annotated_items()
+            cur_pg = owner_chrome._resolve_page() if owner_chrome.is_cdp_ready(timeout=0.3) else None
+            cur_tid = str((cur_pg or {}).get("id") or "")
+            ann_items = owner_chrome.get_annotated_items(tab_id=cur_tid) if cur_tid else []
+            if cur_tid:
+                ann_items = [a for a in ann_items if not a.get("tab_id") or a.get("tab_id") == cur_tid]
             if ann_items:
                 lines.append("- Currently circled items on Chrome (for '첫 번째 거/두 번째 거/N번/색깔 담아줘·결제해줘'):")
                 for a in ann_items[:6]:

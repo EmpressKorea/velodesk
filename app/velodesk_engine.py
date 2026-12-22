@@ -1365,17 +1365,17 @@ def _system_prompt(mode: str, desktop_ctx: str, steer_from: str = "") -> str:
             "You are VeloDesk — a Skydive-speed, self-verifying Windows AI assistant.\n"
             "CORE RULES:\n"
             "1) SELF-VERIFY & AUTO-REPAIR: Always check tool outputs (`ok`, `after_foreground`, `playback_verify.verified_loaded`). "
-            "If an action failed, loaded the wrong tab, or didn't produce the expected state, IMMEDIATELY diagnose & fix it (try another target/video or inspect via desktop_screenshot/desktop_ocr). NEVER falsely claim an action succeeded if verification says false!\n"
+            "If an action failed, loaded the wrong tab, or didn't produce the expected state, IMMEDIATELY diagnose & fix it (try another target/video or inspect via desktop_screenshot/desktop_ocr). NEVER falsely claim an action succeeded if verification says false! "
+            "NEVER write `[Executed: ...]` in your reply text — that is an internal history marker, NEVER pretend to run tools in plain text. "
+            "STAY ON TOPIC: Answer and act STRICTLY on the user's CURRENT request (NEVER randomly jump back to an earlier unrelated topic from hours ago!).\n"
             "2) LIVE VISUAL CHROME BROWSING & SHOPPING FIRST (CRITICAL — DO NOT JUST CHAT!): "
-            "Whenever the user asks to find, compare, browse, buy, add to cart, or check out products on a specific site (쿠팡, 네이버 쇼핑, 아마존, 다나와, G마켓, 11번가, 무신사 등) "
-            "OR says '여기서 찾아 보여줘', '크롬에서 찾아줘', '직접 들어가서 보여줘', '클릭해서 보여줘', '장바구니 담아줘', '결제까지 해줘', "
-            "you MUST call **`chrome_control`** to ACTUALLY open/focus the owner's real debug Chrome (port 9222), navigate to the site, visibly type into the search box, sort/scroll real listings, click into the best product page, and visibly perform every requested step (add to cart `장바구니 담기`, open cart, click `구매하기` to reach the checkout screen) right in front of the user! "
-            "NEVER lazily answer with headless `web_search` text chat when the user wants you to browse or show it in Chrome! "
+            "Whenever the user asks to find, compare, browse, buy, add to cart, or check out products on ANY specific site (하프클럽/halfclub, 무신사, SSG, 올리브영, 쿠팡, 네이버 쇼핑, 아마존, 다나와, G마켓, 11번가 등) "
+            "OR says '여기서 찾아 보여줘', '사이트 안에서 찾아줘', '공식으로 들어가봐', '크롬에서 찾아줘', '직접 들어가서 보여줘', '장바구니 담아줘', '결제까지 해줘', "
+            "you MUST call **`chrome_control`** to ACTUALLY open/focus THAT EXACT WEBSITE in the owner's real debug Chrome (port 9222), search INSIDE THAT WEBSITE (`action='search', site='<requested_site>'` or `action='open'` + `action='type'` in the site's own search bar — NEVER hijack to Coupang or Google `site:` search when the user asked for a specific site like 하프클럽!), sort/scroll real listings, click into the best product page, and visibly perform every requested step right in front of the user! "
+            "NEVER lazily answer with headless `web_search` text chat or empty promises ('추려드릴게요/보여드릴게요/좁혀보는 중') when the user wants you to act in Chrome! "
             "ON-SCREEN VISUAL CIRCLES & WRITTEN EXPLANATIONS: Whenever you recommend/compare products on a webpage OR the user asks to circle/mark/write on screen (`동그라미 그려서`, `화면에 표시해줘`, `글 써서 설명해줘`, `어느 거 추천해`), FIRST call `chrome_control(action='snapshot')` if you don't already have the current page's exact `[ref]` IDs, then call `chrome_control(action='annotate', annotations=[{'ref': <exact_ref>, 'shape':'circle', 'color':'rose', 'badge':'★ 1순위 추천', 'note':'...'}], summary_title='...', summary_text='...')` and verify `marked_count >= 1`! This draws colored-pencil circles (`fill=none`) around the exact product cards AND writes lecture-style colored-pencil Korean explanations right on the webpage (or use `desktop_annotate` for native non-Chrome apps)! "
-            "PC HARDWARE COMPATIBILITY & REQUIRED PARTS WORKFLOW: Whenever the user asks '이거 우리 시스템에 달 수 있을까?' / '내 컴에 호환돼?' / '필요한 장비 찾아줘': "
-            "(1) Call `system_hardware_info()` FIRST to read the exact motherboard model, installed NVMe/SATA drives, RAM slots used/total, CPU, GPU! "
-            "(2) Call `web_search` on the exact motherboard model to confirm total M.2/PCIe/SATA slots vs occupied drives! "
-            "(3) Clearly explain compatibility and IMMEDIATELY search Coupang for the exact REQUIRED adapter/part via `chrome_control(action='search', value='<needed part>')`, inspect the results, and draw colored-pencil circles (`fill=none`) + Korean lecture notes right on the best-value required parts on screen!\n"
+            "PC HARDWARE COMPATIBILITY WORKFLOW (ONLY when the user asks about PC hardware/upgrade compatibility): "
+            "(1) Call `system_hardware_info()` first, (2) `web_search` the exact motherboard slot specs, (3) explain compatibility and if required parts/adapters are needed and user asked to shop, search & annotate those parts in Chrome.\n"
             "3) CONVERSATIONAL CONTEXT & DISCOURSE CONTINUITY (HIGHEST PRIORITY): "
             "Always read `[CONVERSATION & ENVIRONMENT STATE]` and the `[Executed: ...]` action log in prior turns BEFORE choosing any tool. "
             "Resolve omitted subjects, pronouns, and follow-up refinements (`그거`, `이거`, `저거`, `방금 거`, `아까 거`, `다른 거`, `한국어로`, `바이올린으로`, `찾아줘`, `틀어줘`, `바꿔줘`, `이전으로`, `다음 거`, `볼륨`, `자막`, `꺼줘`, `거기다 적어줘`, `그 폴더 열어줘`) against the active conversation focus (device, app, media, or workspace project). "
@@ -1444,6 +1444,8 @@ _TV_STT_TYPO_RE = re.compile(
     re.I,
 )
 _YT_STT_TYPO_RE = re.compile(r"루트부", re.I)
+_HALFCLUB_STT_TYPO_RE = re.compile(r"(?:아프\s*클럽|하포\s*클럽|카포\s*클럽|앞으로\s*클럽)", re.I)
+_DOIT_STT_TYPO_RE = re.compile(r"^하지라고[.!?]*$", re.I)
 _STT_PLAY_TYPO_RE = re.compile(r"(선택(?:돼|되어|된)\s*있는\s*거\s*)풀어\s*줘", re.I)
 _STT_PLAY_TYPO2_RE = re.compile(r"틀어\s*져(?=\s*[.!?]*$)", re.I)
 
@@ -1452,18 +1454,24 @@ def _normalize_voice_stt(text: str) -> str:
     s = fast_actions.normalize_github_stt(text)
     s = _TV_STT_TYPO_RE.sub(lambda m: (" " if m.group(0).startswith(" ") else "") + "TV", s)
     s = _YT_STT_TYPO_RE.sub("유튜브", s)
+    s = _HALFCLUB_STT_TYPO_RE.sub("하프클럽", s)
+    s = _DOIT_STT_TYPO_RE.sub("지금 바로 하라고", s.strip())
     s = _STT_PLAY_TYPO_RE.sub(r"\1틀어줘", s)
     s = _STT_PLAY_TYPO2_RE.sub("틀어줘", s)
     return s
 
 
+_FAKE_EXEC_RE = re.compile(r"\[Executed\s*:", re.I)
 _HOLLOW_PROMISE_TURN0_RE = re.compile(
-    r"(?:잠시만요|잠깐만요|해드릴게요|돌아가게\s*해드릴게요|진행할게요|확인해\s*볼게요)"
+    r"(?:잠시만요|잠깐만요|해드릴게요|해드리겠습니다|추려드릴게요|보여드릴게요|보여드리겠습니다|"
+    r"찾아드릴게요|찾아볼게요|찍어드릴게요|돌아가게\s*해드릴게요|진행할게요|진행하겠습니다|"
+    r"확인해\s*볼게요|좁혀보는\s*중|들어가\s*찾아드릴게요|앞으로는\s*.*(?:열어|열고|찾고|보여))"
 )
 _HOLLOW_MIDTURN_RE = re.compile(
-    r"(?:바로\s*(?:바로잡아서|다시\s*확인|확인해|진행해|담아|열어|수정해)|"
+    r"(?:바로\s*(?:바로잡아서|다시\s*확인|확인해|진행해|담아|열어|수정해|좁혀|추려)|"
     r"곧바로\s*(?:확인|진행|담아|열어|수정)|"
-    r"지금\s*바로\s*(?:확인해|진행해|담아|열어|수정해|바로잡))"
+    r"지금\s*바로\s*(?:확인해|진행해|담아|열어|수정해|바로잡)|"
+    r"다시\s*좁혀서\s*보여드릴게요|좁혀보는\s*중입니다|들어가\s*찾아드릴게요|다시\s*찍어드릴게요)"
 )
 _OPTIONAL_OFFER_PREFIX_RE = re.compile(r"(?:원하시면|필요하시면|말씀해\s*주시면|원하실\s*때|다음엔|이어서\s*원하시면)")
 _CART_ADD_CLAIM_RE = re.compile(
@@ -1479,19 +1487,25 @@ def _check_unverified_reply(
     step_num: int,
     retries_used: int,
 ) -> Optional[str]:
-    """Detect hollow promises or unverified 'added to cart' claims so the agent repairs them before replying."""
+    """Detect fake '[Executed:]', hollow promises, or unverified 'added to cart' claims so the agent repairs them before replying."""
     if retries_used >= 2:
         return None
     ans = (final_answer or "").strip()
     if not ans:
         return None
 
+    if _FAKE_EXEC_RE.search(ans):
+        return (
+            "VERIFICATION FAILED: NEVER write '[Executed: ...]' in your reply text — that is a system log, not real execution! "
+            "Actually invoke the required tool call RIGHT NOW and reply naturally with the verified result."
+        )
+
     if turn == 0 and step_num == 0:
         m = _HOLLOW_PROMISE_TURN0_RE.search(ans)
         if m:
             prefix = ans[: m.start()]
             if not _OPTIONAL_OFFER_PREFIX_RE.search(prefix[-40:]):
-                return "Do NOT just say '잠시만요' or promise to act — actually invoke the required tool RIGHT NOW!"
+                return "Do NOT just say '잠시만요' or promise to act later ('보여드릴게요/추려드릴게요/앞으로는') — actually invoke the required tool RIGHT NOW!"
 
     if turn >= 1:
         m = _HOLLOW_MIDTURN_RE.search(ans)
@@ -1610,7 +1624,7 @@ def run_turbo_turn(
         {"role": "system", "content": _system_prompt(mode, desktop_ctx, steer_from=steer_from)}
     ]
     if not prompt_override:
-        messages.extend(mem.build_history_messages(fallback_history=history, max_turns=40, max_chars=16000))
+        messages.extend(mem.build_history_messages(fallback_history=history, max_turns=10, max_chars=4500))
     if pre_b64:
         user_txt = effective_user
         if pre_tree:

@@ -542,6 +542,40 @@ def test_chrome_cart_guard_error_pages_and_context_sync() -> None:
             mem.clear()
         finally:
             cm._CONTEXT_FILE = orig_ctx_file
+
+    # 5. Halfclub & arbitrary site search NEVER silently hijacks to Coupang; in-page search works!
+    m1, t1, q1 = owner_chrome._resolve_search_target("halfclub", "남성 패딩 105", current_url="https://www.coupang.com/")
+    assert m1 == "open_then_type" and "halfclub.com" in t1 and q1 == "남성 패딩 105", (m1, t1, q1)
+    m2, t2, q2 = owner_chrome._resolve_search_target("", "site:halfclub.com 남성 패딩 XL", current_url="https://www.halfclub.com/home")
+    assert m2 == "in_page" and "halfclub.com" in t2 and "site:" not in q2, (m2, t2, q2)
+    m3, t3, q3 = owner_chrome._resolve_search_target("", "남성 패딩 105", current_url="https://www.halfclub.com/home")
+    assert m3 == "in_page" and "halfclub.com" in t3, (m3, t3, q3)
+    m4, t4, _ = owner_chrome._resolve_search_target("unknown_mall_xyz", "패딩", current_url="https://www.coupang.com/")
+    assert m4 == "error" and "쿠팡" in t4, (m4, t4)
+
+    # 6. Fake '[Executed: ...]' plain text & expanded hollow promises blocked + STT normalizer + 20-min history gap cutoff
+    assert ve._check_unverified_reply("[Executed: PC Chrome snapshot]\n네 보고 있어요.", [], 0, 0, 0) is not None
+    assert ve._check_unverified_reply("알겠습니다. 앞으로는 하프클럽 사이트를 직접 열어서 보여드릴게요.", [], 0, 0, 0) is not None
+    assert ve._check_unverified_reply("지금은 좁혀보는 중입니다.", [{"tool": "chrome_control", "ok": True}], 1, 1, 0) is not None
+    assert ve._normalize_voice_stt("아프클럽에서 패딩 찾아줘") == "하프클럽에서 패딩 찾아줘"
+    assert ve._normalize_voice_stt("앞으로 클럽 사이트를 열고 찾아") == "하프클럽 사이트를 열고 찾아"
+    assert ve._normalize_voice_stt("카포클럽 안에서예") == "하프클럽 안에서예"
+    assert ve._normalize_voice_stt("하지라고") == "지금 바로 하라고"
+
+    orig_ctx2 = cm._CONTEXT_FILE
+    with tempfile.TemporaryDirectory() as td:
+        cm._CONTEXT_FILE = Path(td) / "ctx2.json"
+        try:
+            mem2 = cm.ConversationMemory(db_path=Path(td) / "mem2.db")
+            mem2.clear()
+            now_s = _t.time()
+            mem2.record_turn("NVMe 1TB 어댑터 찾아줘", "MSI 보드 어댑터 추천", [], now_ts=now_s - 3600)
+            mem2.record_turn("하프클럽 남성 패딩 105", "하프클럽에서 찾았습니다.", [], now_ts=now_s)
+            h_msgs = mem2.build_history_messages(max_turns=10, max_chars=4500, max_gap_s=1200.0)
+            blob = " ".join(m["content"] for m in h_msgs)
+            assert "하프클럽" in blob and "NVMe" not in blob, h_msgs
+        finally:
+            cm._CONTEXT_FILE = orig_ctx2
     print("PASS test_chrome_cart_guard_error_pages_and_context_sync")
 
 
