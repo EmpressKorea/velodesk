@@ -315,3 +315,78 @@ def inspect_hardware(force_refresh: bool = False) -> dict[str, Any]:
         _CACHE = result
         _CACHE_TS = now
     return result
+
+
+def inspect_live_usage() -> dict[str, Any]:
+    """Fast real-time PC health & bottleneck check: CPU %, RAM used/free, GPU temp/util/VRAM, top heavy apps, disk free."""
+    ps = (
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8;"
+        "$os = Get-CimInstance Win32_OperatingSystem | Select-Object TotalVisibleMemorySize, FreePhysicalMemory;"
+        "$cpu = (Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average;"
+        "$topMem = Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 6 Name, Id, @{N='MB';E={[math]::Round($_.WorkingSet64/1MB,0)}}, @{N='CPU_s';E={[math]::Round($_.CPU,1)}};"
+        "$vols = Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | Select-Object DeviceID, @{N='FreeGB';E={[math]::Round($_.FreeSpace/1GB,1)}}, @{N='TotalGB';E={[math]::Round($_.Size/1GB,1)}};"
+        "[PSCustomObject]@{cpu_pct=$cpu; os=$os; top_ram=$topMem; volumes=$vols} | ConvertTo-Json -Depth 4 -Compress"
+    )
+    try:
+        p = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=8,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        raw = (p.stdout or "").strip()
+        data = json.loads(raw) if raw else {}
+    except Exception as e:
+        return {"ok": False, "error": f"실시간 리소스 조회 실패: {e}"}
+
+    os_d = data.get("os") or {}
+    total_kb = float(os_d.get("TotalVisibleMemorySize") or 0)
+    free_kb = float(os_d.get("FreePhysicalMemory") or 0)
+    used_gb = round((total_kb - free_kb) / (1024 * 1024), 1) if total_kb else None
+    total_gb = round(total_kb / (1024 * 1024), 1) if total_kb else None
+    ram_pct = round(((total_kb - free_kb) / total_kb) * 100.0, 1) if total_kb else None
+
+    # Live NVIDIA GPU telemetry (temp, utilization, VRAM used/total)
+    gpu_live = []
+    try:
+        gp = subprocess.run(
+            ["nvidia-smi", "--query-gpu=name,temperature.gpu,utilization.gpu,memory.used,memory.total", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=3,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        if gp.returncode == 0 and gp.stdout.strip():
+            for line in gp.stdout.strip().splitlines():
+                parts = [x.strip() for x in line.split(",")]
+                if len(parts) >= 5:
+                    gpu_live.append({
+                        "name": parts[0],
+                        "temp_c": int(float(parts[1])),
+                        "util_pct": int(float(parts[2])),
+                        "vram_used_gb": round(float(parts[3]) / 1024.0, 1),
+                        "vram_total_gb": round(float(parts[4]) / 1024.0, 1),
+                    })
+    except Exception:
+        pass
+
+    top_ram = data.get("top_ram") or []
+    if isinstance(top_ram, dict):
+        top_ram = [top_ram]
+    vols = data.get("volumes") or []
+    if isinstance(vols, dict):
+        vols = [vols]
+
+    return {
+        "ok": True,
+        "cpu_pct": data.get("cpu_pct"),
+        "ram": {"used_gb": used_gb, "total_gb": total_gb, "used_pct": ram_pct},
+        "gpu": gpu_live,
+        "top_memory_processes": top_ram,
+        "volumes": vols,
+    }

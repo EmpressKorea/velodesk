@@ -352,6 +352,31 @@ def test_owner_chrome_shopping_routing_and_payment_guard():
     import system_hardware
     hw = system_hardware.inspect_hardware()
     assert hw.get("ok") and hw["motherboard"]["model"] and hw["storage"]["disks"]
+    lv = system_hardware.inspect_live_usage()
+    assert lv.get("ok") and lv["ram"]["total_gb"] > 0
+
+    import pc_utilities
+    assert pc_utilities.parse_korean_duration("10분") == 600
+    assert pc_utilities.parse_korean_duration("1시간 반") == 5400
+    assert pc_utilities.parse_korean_duration("45초") == 45
+    t_res = pc_utilities.set_timer(300, label="테스트")
+    assert t_res["ok"] and len(pc_utilities.list_timers()["timers"]) >= 1
+    assert pc_utilities.cancel_timer("테스트")["ok"]
+
+    assert fast_actions.parse_fast_intent("연필 표시 지워줘")["kind"] == "chrome_clear_marks"
+    assert fast_actions.parse_fast_intent("동그라미 지워줘")["kind"] == "chrome_clear_marks"
+    assert fast_actions.parse_fast_intent("이 페이지 링크 복사해줘")["kind"] == "chrome_copy_url"
+    assert fast_actions.parse_fast_intent("중복 탭 정리해줘")["kind"] == "chrome_close_dups"
+    assert fast_actions.parse_fast_intent("방금 닫은 탭 다시 열어줘")["key"] == "ctrl+shift+t"
+    assert fast_actions.parse_fast_intent("글자 키워줘")["key"] == "ctrl+="
+    assert fast_actions.parse_fast_intent("10분 뒤에 라면 알려줘")["kind"] == "timer_set"
+    assert fast_actions.parse_fast_intent("방금 다운받은 파일 열어줘")["kind"] == "open_latest_download"
+    assert fast_actions.parse_fast_intent("다운로드 폴더 열어줘")["kind"] == "open_folder"
+    assert fast_actions.parse_fast_intent("컴퓨터 상태 확인해줘")["kind"] == "pc_health"
+    assert owner_chrome._match_color_family("빨간 동그라미", "red")
+    assert owner_chrome._match_color_family("파란색", "blue")
+    assert owner_chrome._match_color_family("주황", "amber")
+    assert "pc_utility" in tool_names
 
     # Payment safety regex blocks final charge on checkout URLs while allowing '장바구니 담기' / '바로구매' on product pages
     assert owner_chrome._CHECKOUT_URL_RE.search("https://checkout.coupang.com/checkout")

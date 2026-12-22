@@ -48,6 +48,10 @@ SLASH_COMMANDS: list[tuple[str, str]] = [
     ("/open ", "앱 실행 (메모장, 계산기, 크롬 등)"),
     ("/do ", "VeloDesk 네이티브 스크립트 즉시 실행"),
     ("/clear", "대화 내용 및 기억 초기화"),
+    ("/hw", "내 PC 하드웨어 사양 + 실시간 CPU/RAM/GPU/디스크 확인"),
+    ("/timer ", "음성 알림 타이머 (예: /timer 10분 라면)"),
+    ("/downloads", "최근 다운로드 파일 목록·바로 열기"),
+    ("/clearmarks", "크롬 화면 색연필 동그라미 즉시 지우기"),
     ("/doctor", "VeloDesk 엔진 자가 진단"),
 ]
 

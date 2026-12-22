@@ -598,10 +598,10 @@ _SNAPSHOT_JS = r"""(() => {
         }
     }
 
-    // 3. E-commerce product listings (Coupang / Naver / Amazon / generic product cards)
+    // 3. E-commerce product listings (Coupang / Naver Shopping / Danawa / Amazon / Gmarket / 11st / Musinsa)
     const products = [];
     const prodLinks = [...document.querySelectorAll(
-        'a[href*="/vp/products/"], a[href*="/products/"], a[href*="/dp/"], a[class*="product"], li.search-product a'
+        'a[href*="/vp/products/"], a[href*="/products/"], a[href*="/dp/"], a[href*="pcode="], a[href*="goodscode="], a[href*="nvMid="], a[class*="product"], a[class*="Product"], li.search-product a, .prod_main_info a.click_log_product_standard_title_'
     )];
     const seenHref = new Set();
     for (const a of prodLinks) {
@@ -743,11 +743,62 @@ def _locate_element_js(ref: Optional[int], text: str, selector: str) -> str:
     }})()"""
 
 
+_SEARCH_SITE_URLS: dict[str, str] = {
+    "coupang": "https://www.coupang.com/np/search?q={q}",
+    "쿠팡": "https://www.coupang.com/np/search?q={q}",
+    "naver_shopping": "https://search.shopping.naver.com/search/all?query={q}",
+    "네이버쇼핑": "https://search.shopping.naver.com/search/all?query={q}",
+    "네이버 쇼핑": "https://search.shopping.naver.com/search/all?query={q}",
+    "danawa": "https://search.danawa.com/dsearch.php?query={q}",
+    "다나와": "https://search.danawa.com/dsearch.php?query={q}",
+    "amazon": "https://www.amazon.com/s?k={q}",
+    "아마존": "https://www.amazon.com/s?k={q}",
+    "aliexpress": "https://www.aliexpress.com/wholesale?SearchText={q}",
+    "알리": "https://www.aliexpress.com/wholesale?SearchText={q}",
+    "알리익스프레스": "https://www.aliexpress.com/wholesale?SearchText={q}",
+    "gmarket": "https://browse.gmarket.co.kr/search?keyword={q}",
+    "지마켓": "https://browse.gmarket.co.kr/search?keyword={q}",
+    "11st": "https://search.11st.co.kr/Search.tmall?kwd={q}",
+    "11번가": "https://search.11st.co.kr/Search.tmall?kwd={q}",
+    "musinsa": "https://www.musinsa.com/search/goods?keyword={q}",
+    "무신사": "https://www.musinsa.com/search/goods?keyword={q}",
+    "google": "https://www.google.com/search?q={q}",
+    "구글": "https://www.google.com/search?q={q}",
+    "naver": "https://search.naver.com/search.naver?query={q}",
+    "네이버": "https://search.naver.com/search.naver?query={q}",
+    "youtube": "https://www.youtube.com/results?search_query={q}",
+    "유튜브": "https://www.youtube.com/results?search_query={q}",
+}
+
+_COLOR_ALIASES: dict[str, tuple[str, ...]] = {
+    "red": ("red", "rose", "빨강", "빨간", "붉은", "분홍", "핑크"),
+    "blue": ("blue", "cyan", "sky", "파랑", "파란", "하늘", "청색"),
+    "green": ("green", "emerald", "초록", "녹색", "연두"),
+    "amber": ("amber", "gold", "주황", "노랑", "노란", "황금", "오렌지", "골드"),
+    "violet": ("violet", "purple", "보라", "자주", "퍼플"),
+}
+
+
+def _match_color_family(raw_color: str, target_color: str) -> bool:
+    rc = (raw_color or "").strip().lower()
+    tc = (target_color or "").strip().lower()
+    if not rc or not tc:
+        return False
+    if rc == tc or rc in tc or tc in rc:
+        return True
+    for fam in _COLOR_ALIASES.values():
+        if any(k in rc for k in fam) and any(k in tc for k in fam):
+            return True
+    return False
+
+
 def execute_chrome_action(
     action: str,
     url: str = "",
     ref: Optional[int] = None,
     pick_rank: Optional[int] = None,
+    pick_color: str = "",
+    site: str = "coupang",
     text: str = "",
     selector: str = "",
     value: str = "",
@@ -814,6 +865,95 @@ def execute_chrome_action(
         focus_owner_chrome(chosen["title"])
         return snapshot_page(chosen["id"], on_screenshot=on_screenshot)
 
+    if act == "close_tab":
+        ens = ensure_chrome_running(focus=False)
+        if not ens.get("ok"):
+            return ens
+        pages = list_pages()
+        if not pages:
+            return {"ok": False, "error": "닫을 탭이 없습니다."}
+        target = None
+        if tab_id:
+            target = next((p for p in pages if p["id"] == tab_id), None)
+        elif text:
+            q = text.lower()
+            target = next((p for p in pages if q in p["title"].lower() or q in p["url"].lower()), None)
+        else:
+            target = _resolve_page()
+        if not target:
+            return {"ok": False, "error": f"'{text or tab_id}' 탭을 찾지 못했습니다."}
+        try:
+            _http_get_text(f"/json/close/{target['id']}", timeout=2.5)
+        except Exception as e:
+            return {"ok": False, "error": f"탭 닫기 실패: {e}"}
+        with _LOCK:
+            if _ACTIVE_TAB_ID == target["id"]:
+                _ACTIVE_TAB_ID = ""
+        return {"ok": True, "closed_title": target["title"], "closed_url": target["url"], "remaining_tabs": len(list_pages())}
+
+    if act == "close_duplicates":
+        ens = ensure_chrome_running(focus=False)
+        if not ens.get("ok"):
+            return ens
+        pages = list_pages()
+        seen_urls: set[str] = set()
+        closed: list[str] = []
+        for p in pages:
+            norm_u = (p.get("url") or "").split("#")[0].rstrip("/")
+            if not norm_u or norm_u.startswith("chrome://"):
+                continue
+            if norm_u in seen_urls:
+                try:
+                    _http_get_text(f"/json/close/{p['id']}", timeout=2.0)
+                    closed.append(p.get("title") or norm_u[:50])
+                except Exception:
+                    pass
+            else:
+                seen_urls.add(norm_u)
+        return {"ok": True, "closed_count": len(closed), "closed_titles": closed[:10], "remaining_tabs": len(list_pages())}
+
+    if act == "copy_url":
+        ens = ensure_chrome_running(focus=False)
+        if not ens.get("ok"):
+            return ens
+        pg = _resolve_page(tab_id)
+        if not pg:
+            return {"ok": False, "error": "열려 있는 탭이 없습니다."}
+        u = str(pg.get("url") or "")
+        try:
+            subprocess.run(
+                ["powershell", "-NoProfile", "-Command", "Set-Clipboard -Value $args[0]", u],
+                timeout=3,
+                creationflags=CREATE_NO_WINDOW,
+            )
+        except Exception:
+            pass
+        return {"ok": True, "url": u, "title": pg.get("title", ""), "copied": True}
+
+    if act == "read_page":
+        ens = ensure_chrome_running(focus=False)
+        if not ens.get("ok"):
+            return ens
+        pg = _resolve_page(tab_id)
+        if not pg:
+            return {"ok": False, "error": "활성 탭 없음"}
+        read_js = r"""(() => {
+            const clean = (s) => (s || '').replace(/\s+/g, ' ').trim();
+            const main = document.querySelector('main, article, [role="main"], #contents, .prod-atf, #content') || document.body;
+            const headings = [...(main ? main.querySelectorAll('h1, h2, h3') : [])].map(h => clean(h.innerText)).filter(Boolean).slice(0, 12);
+            const tables = [...document.querySelectorAll('table')].slice(0, 3).map(tb => clean(tb.innerText).slice(0, 600)).filter(Boolean);
+            const reviews = [...document.querySelectorAll('[class*="review"], [class*="sdp-review"], article[class*="review"]')].slice(0, 6).map(r => clean(r.innerText).slice(0, 260)).filter(t => t.length > 25);
+            const text = clean(main ? main.innerText : '').slice(0, 4800);
+            return JSON.stringify({url: location.href, title: document.title, headings, tables, reviews, text});
+        })()"""
+        try:
+            with _CDPSession(pg["ws"], timeout=10.0) as cdp:
+                raw = cdp.eval_js(read_js, timeout=8.0)
+                data = json.loads(raw) if isinstance(raw, str) else {}
+            return {"ok": True, "tab_id": pg["id"], **data}
+        except Exception as e:
+            return {"ok": False, "error": f"페이지 본문 읽기 실패: {e}"}
+
     if act == "search":
         q = (value or text or "").strip()
         if not q:
@@ -822,7 +962,9 @@ def execute_chrome_action(
         if not ens.get("ok"):
             return ens
         enc = urllib.parse.quote_plus(q)
-        target_url = f"https://www.coupang.com/np/search?q={enc}"
+        site_key = (site or "coupang").strip().lower()
+        tmpl = _SEARCH_SITE_URLS.get(site_key) or _SEARCH_SITE_URLS["coupang"]
+        target_url = tmpl.format(q=enc)
         return execute_chrome_action("open", url=target_url, tab_id=tab_id, new_tab=new_tab, on_screenshot=on_screenshot)
 
     if act in ("open", "navigate", "goto"):
@@ -923,15 +1065,26 @@ def execute_chrome_action(
         ens = ensure_chrome_running(focus=True)
         if not ens.get("ok"):
             return ens
-        # Resolve N-th colored-pencil circled item ('첫 번째 거', '두 번째 거', '2번 담아줘') deterministically!
+        # Resolve N-th or color-named colored-pencil circled item ('두 번째 거', '2번', '빨간 동그라미') deterministically!
         picked_item: Optional[dict[str, Any]] = None
-        if pick_rank is not None:
+        if pick_rank is not None or (pick_color and pick_color.strip()):
             ann_all = get_annotated_items()
-            picked_item = next((a for a in ann_all if int(a.get("rank") or 0) == int(pick_rank)), None)
-            if not picked_item and 1 <= int(pick_rank) <= len(ann_all):
-                picked_item = ann_all[int(pick_rank) - 1]
+            if pick_rank is not None:
+                picked_item = next((a for a in ann_all if int(a.get("rank") or 0) == int(pick_rank)), None)
+                if not picked_item and 1 <= int(pick_rank) <= len(ann_all):
+                    picked_item = ann_all[int(pick_rank) - 1]
+            if not picked_item and pick_color:
+                picked_item = next(
+                    (
+                        a for a in ann_all
+                        if _match_color_family(pick_color, str(a.get("color") or ""))
+                        or _match_color_family(pick_color, str(a.get("color_ko") or ""))
+                    ),
+                    None,
+                )
             if not picked_item:
-                return {"ok": False, "error": f"화면에 동그라미 표시된 {pick_rank}번째 항목을 찾지 못했습니다 (현재 {len(ann_all)}개 표시됨)."}
+                which = f"{pick_rank}번째" if pick_rank is not None else f"'{pick_color}' 색"
+                return {"ok": False, "error": f"화면에 동그라미 표시된 {which} 항목을 찾지 못했습니다 (현재 {len(ann_all)}개 표시됨)."}
             if picked_item.get("tab_id") and not tab_id:
                 tab_id = str(picked_item["tab_id"])
             if picked_item.get("ref") is not None and ref is None:

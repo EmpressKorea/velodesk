@@ -565,11 +565,13 @@ def _build_tools(mode: str) -> list[dict]:
                     "properties": {
                         "action": {
                             "type": "string",
-                            "enum": ["ensure", "open", "search", "snapshot", "click", "type", "annotate", "clear_annotations", "scroll", "tabs", "switch_tab", "back", "forward", "reload"],
+                            "enum": ["ensure", "open", "search", "snapshot", "read_page", "click", "type", "annotate", "clear_annotations", "scroll", "tabs", "switch_tab", "close_tab", "close_duplicates", "copy_url", "back", "forward", "reload"],
                         },
                         "url": {"type": "string"},
+                        "site": {"type": "string", "default": "coupang"},
                         "ref": {"type": "integer"},
                         "pick_rank": {"type": "integer"},
+                        "pick_color": {"type": "string"},
                         "text": {"type": "string"},
                         "selector": {"type": "string"},
                         "value": {"type": "string"},
@@ -867,15 +869,35 @@ def _build_tools(mode: str) -> list[dict]:
             "function": {
                 "name": "system_hardware_info",
                 "description": (
-                    "Inspect THIS PC's live hardware specs (~400 ms, cached): exact motherboard model, CPU, GPU + real VRAM, "
-                    "RAM DDR type & used/free slots, installed NVMe/SATA SSD/HDD counts & models, and disk free space. "
-                    "ALWAYS call this FIRST whenever the user asks whether a product/part fits or is compatible with their PC/system!"
+                    "Inspect THIS PC's hardware specs (mode='specs': motherboard, M.2/SATA slots vs installed drives, CPU, GPU VRAM, RAM slots) "
+                    "OR real-time health (mode='live_usage': CPU %, RAM used/free, GPU temp/VRAM, top heavy processes)."
                 ),
                 "parameters": {
                     "type": "object",
                     "properties": {
+                        "mode": {"type": "string", "enum": ["specs", "live_usage"], "default": "specs"},
                         "force_refresh": {"type": "boolean", "default": False},
                     },
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "pc_utility",
+                "description": "Voice timers/reminders (set_timer, list_timers, cancel_timer) and recent Downloads/Desktop/Documents file finder (find_files, open_folder).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "enum": ["set_timer", "list_timers", "cancel_timer", "find_files", "open_folder"]},
+                        "seconds": {"type": "integer"},
+                        "label": {"type": "string"},
+                        "query": {"type": "string"},
+                        "folder": {"type": "string", "default": "all"},
+                        "open_first": {"type": "boolean", "default": False},
+                        "reveal": {"type": "boolean", "default": False},
+                    },
+                    "required": ["action"],
                 },
             },
         },
@@ -990,7 +1012,9 @@ def _friendly_step_label(name: str, args: dict) -> str:
     if name == "recall_memory":
         return f"검증 기억 조회 · {args.get('query') or args.get('action', 'search')}"
     if name == "system_hardware_info":
-        return "내 PC 하드웨어·슬롯 분석"
+        return "내 PC 실시간 리소스 진단" if args.get("mode") == "live_usage" else "내 PC 하드웨어·슬롯 분석"
+    if name == "pc_utility":
+        return f"PC 편의 도구 · {args.get('action', '')}"
     if name == "workspace_lookup":
         act = str(args.get("action") or "summary")
         tgt = str(args.get("project") or args.get("query") or "")
@@ -1057,6 +1081,8 @@ def _execute_tool(
             url=str(args.get("url") or ""),
             ref=(int(args["ref"]) if args.get("ref") is not None else None),
             pick_rank=(int(args["pick_rank"]) if args.get("pick_rank") is not None else None),
+            pick_color=str(args.get("pick_color") or ""),
+            site=str(args.get("site") or "coupang"),
             text=str(args.get("text") or ""),
             selector=str(args.get("selector") or ""),
             value=str(args.get("value") or ""),
@@ -1243,8 +1269,33 @@ def _execute_tool(
 
     if name == "system_hardware_info":
         import system_hardware
-        res = system_hardware.inspect_hardware(force_refresh=bool(args.get("force_refresh", False)))
-        return json.dumps(res, ensure_ascii=False)[:3600], None
+        if str(args.get("mode") or "specs") == "live_usage":
+            res = system_hardware.inspect_live_usage()
+        else:
+            res = system_hardware.inspect_hardware(force_refresh=bool(args.get("force_refresh", False)))
+        return json.dumps(res, ensure_ascii=False)[:3800], None
+
+    if name == "pc_utility":
+        import pc_utilities
+        act = str(args.get("action") or "list_timers")
+        if act == "set_timer":
+            res = pc_utilities.set_timer(int(args.get("seconds") or 60), label=str(args.get("label") or ""))
+        elif act == "list_timers":
+            res = pc_utilities.list_timers()
+        elif act == "cancel_timer":
+            res = pc_utilities.cancel_timer(str(args.get("query") or ""))
+        elif act == "open_folder":
+            res = pc_utilities.open_user_folder(str(args.get("folder") or "downloads"))
+        elif act == "find_files":
+            res = pc_utilities.find_recent_files(
+                query=str(args.get("query") or ""),
+                folder=str(args.get("folder") or "all"),
+                open_first=bool(args.get("open_first", False)),
+                reveal=bool(args.get("reveal", False)),
+            )
+        else:
+            res = {"ok": False, "error": f"unknown pc_utility action: {act}"}
+        return json.dumps(res, ensure_ascii=False)[:2800], None
 
     if name == "workspace_lookup":
         import workspace_memory

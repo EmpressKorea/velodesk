@@ -231,6 +231,87 @@ class CommandRunner:
         cmd = parts[0].lower()
         arg = parts[1].strip() if len(parts) > 1 else ""
 
+        if cmd == "/hw":
+            import system_hardware
+            cb.on_status("running", "내 PC 사양 + 실시간 리소스 분석 중...")
+            sp = system_hardware.inspect_hardware()
+            lv = system_hardware.inspect_live_usage()
+            mb = sp.get("motherboard") or {}
+            cpu = sp.get("cpu") or {}
+            ram = sp.get("ram") or {}
+            st = sp.get("storage") or {}
+            lram = lv.get("ram") or {}
+            gpu_s = ", ".join(f"{g['name']} ({g.get('vram_gb')}GB)" for g in (sp.get("gpus") or []))
+            gpu_live = ""
+            if lv.get("gpu"):
+                g0 = lv["gpu"][0]
+                gpu_live = f" · 실시간 `{g0['temp_c']}°C` / `{g0['util_pct']}%` (VRAM `{g0['vram_used_gb']}/{g0['vram_total_gb']}GB`)"
+            m2_s = f"M.2 `{mb.get('m2_slots_used')}/{mb.get('m2_slots_total')}` 사용" if mb.get("m2_slots_total") else f"NVMe `{st.get('nvme_installed_count')}`개"
+            msg = (
+                f"**내 PC 하드웨어 & 실시간 상태**\n"
+                f"- 메인보드: **{mb.get('model')}** ({m2_s} · SATA `{mb.get('sata_ports_used')}/{mb.get('sata_ports_total') or '?'}`)\n"
+                f"- CPU/GPU: {cpu.get('name')} (`{lv.get('cpu_pct')}%`) · {gpu_s}{gpu_live}\n"
+                f"- RAM: `{ram.get('ddr_type')} {ram.get('total_gb')}GB` (슬롯 `{ram.get('slots_used')}/{ram.get('slots_total')}` · 사용 `{lram.get('used_gb')}GB` / `{lram.get('used_pct')}%`)"
+            )
+            cb.on_log("ai", msg)
+            cb.on_status("done", "PC 사양·상태 확인 완료")
+            cb.on_done(True, msg)
+            return
+
+        if cmd == "/timer":
+            import pc_utilities
+            if not arg or arg.lower() in ("list", "목록", "확인"):
+                res = pc_utilities.list_timers()
+                tms = res.get("timers") or []
+                msg = ("실행 중인 타이머가 없어요." if not tms else "**실행 중인 타이머**\n" + "\n".join(f"- `{t['remaining']}` 남음 ({t['ends_at']}) {t['label']}" for t in tms))
+                cb.on_log("ai", msg)
+                cb.on_status("done", "타이머 확인")
+                cb.on_done(True, msg)
+                return
+            if arg.lower().startswith(("cancel", "stop", "취소")):
+                res = pc_utilities.cancel_timer("")
+                msg = f"타이머 {res['cancelled_count']}개를 취소했어요." if res.get("ok") else "취소할 타이머가 없어요."
+                cb.on_log("ai", msg)
+                cb.on_status("done", "타이머 취소")
+                cb.on_done(True, msg)
+                return
+            secs = pc_utilities.parse_korean_duration(arg)
+            if not secs:
+                cb.on_log("error", "사용법: /timer 10분 라면  또는  /timer 30초")
+                cb.on_done(False, "시간을 인식하지 못했습니다.")
+                return
+            lbl = re.sub(r"\d+\s*(?:시간|시|분|초|hours?|hrs?|mins?|minutes?|secs?|seconds?|[hms])|반", "", arg, flags=re.I).strip()
+            res = pc_utilities.set_timer(secs, label=lbl)
+            msg = f"**{res['duration']} 타이머**{(' (' + res['label'] + ')') if res.get('label') else ''} 시작 — `{res['ends_at']}`에 음성으로 알려드릴게요."
+            cb.on_log("ai", msg)
+            cb.on_status("done", f"타이머 {res['duration']}")
+            cb.on_done(True, msg)
+            return
+
+        if cmd == "/downloads":
+            import pc_utilities
+            open_it = arg.lower() in ("open", "열기", "열어")
+            res = pc_utilities.find_recent_files(query="" if open_it else arg, folder="downloads", limit=6, open_first=open_it)
+            files = res.get("files") or []
+            if not files:
+                cb.on_log("ai", "다운로드 폴더에서 일치하는 파일이 없어요.")
+                cb.on_done(True, "파일 없음")
+                return
+            lines = [f"- **{f['name']}** (`{f['size_kb']}KB` · `{f['modified']}`)" for f in files]
+            msg = ("**최근 다운로드 파일 (1번 열기 완료)**\n" if open_it else "**최근 다운로드 파일**\n") + "\n".join(lines)
+            cb.on_log("ai", msg)
+            cb.on_status("done", f"다운로드 {len(files)}건")
+            cb.on_done(True, msg)
+            return
+
+        if cmd == "/clearmarks":
+            import owner_chrome
+            owner_chrome.execute_chrome_action("clear_annotations")
+            cb.on_log("step", "크롬 화면의 색연필 표시를 지웠어요.")
+            cb.on_status("done", "표시 지우기 완료")
+            cb.on_done(True, "크롬 화면의 색연필 표시를 지웠어요.")
+            return
+
         if cmd == "/clear":
             self.clear_history()
             cb.on_log("info", "현재 대화 흐름을 초기화했습니다. (검증된 장기 기억은 유지됩니다 · 전체 삭제는 /memory clear)")

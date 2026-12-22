@@ -285,6 +285,10 @@ def parse_fast_intent(text: str, mode: str = "act", active_target: str = "") -> 
     if is_stop_phrase(clean):
         return {"kind": "stop_conversation", "label": "대화 종료"}
 
+    # Instant clear colored-pencil annotations on Chrome (0 ms LLM!)
+    if re.search(r"^(?:(?:연필|색연필|동그라미|화면)\s*)?(?:표시|동그라미|낙서|판서|글씨)\s*(?:다\s*)?(?:지워줘|지워|없애줘|없애|치워줘|삭제해줘)$", clean, re.I):
+        return {"kind": "chrome_clear_marks", "label": "화면 색연필 표시 지우기"}
+
     # Never hijack Smart TV / Remote PC / explicit IPv4 requests into local PC fast_actions!
     if re.search(r"(?:티비|티브이|티뷔|텔레비전|거실|안방|구글\s*티비|애플\s*티비|스마트\s*티비|리모컨|\btv\b|google\s*tv|apple\s*tv|(?:키비|삐삐|기비|티피|띠비|다비|디비|팁이)\s*(?:에서|에|로|가|는)?\s*(?:유튜브|유투브|넷플릭스|넷플|디즈니|티빙|쿠팡|소리|볼륨|꺼|켜|틀어|바꿔|앞으로|뒤로|이전|홈)|원격|서브\s*컴|다른\s*(?:컴|피씨|기기|ip)|홈\s*어시스턴트|\b\d{1,3}(?:\.\d{1,3}){3}\b)", clean, re.I):
         return None
@@ -350,11 +354,56 @@ def parse_fast_intent(text: str, mode: str = "act", active_target: str = "") -> 
     if re.search(r"^(?:화면\s*잠금|컴퓨터\s*잠금|잠금\s*화면|pc\s*잠가)(?:\s*(?:해줘|줘|주세요))?$|^lock\s*(?:screen|pc)?$", low):
         return {"kind": "lock_pc", "label": "화면 잠금"}
 
-    # 3b. Instant Local Utilities (Clock / Date / Calculator / Direct Domain URL)
+    # 3b. Instant Local Utilities (Clock / Date / Calculator / Timers / Folders / Browser Convenience / Direct Domain URL)
     if re.search(r"^(?:지금\s*몇\s*시|현재\s*시간|몇\s*시야|시간\s*알려줘|what\s+time)", low):
         return {"kind": "clock", "label": "현재 시각"}
     if re.search(r"^(?:오늘\s*며칠|오늘\s*날짜|며칠이야|날짜\s*알려줘|what(?:'s| is)\s+the\s+date)", low):
         return {"kind": "date", "label": "오늘 날짜"}
+
+    # Instant Voice Timers ("10분 타이머 맞춰줘", "3분 뒤에 라면 알려줘", "타이머 취소", "타이머 남은 시간")
+    if re.search(r"(?:타이머|알람).*(?:취소|꺼|삭제|멈춰)", clean, re.I):
+        return {"kind": "timer_cancel", "query": "", "label": "타이머 취소"}
+    if re.search(r"^(?:타이머|남은\s*시간)(?:\s*(?:알려줘|확인|목록|보여줘))?$", clean, re.I):
+        return {"kind": "timer_list", "label": "타이머 확인"}
+    m_tm = re.match(r"^(.+?)\s*(?:뒤에|후에)?\s*(?:(.+?)\s*)?(?:타이머(?:\s*(?:맞춰|설정|켜|시작))?|알려)(?:해줘|줘|주세요)?$", clean, re.I)
+    if m_tm and re.search(r"\d+\s*(?:시간|시|분|초|h|m|s)", m_tm.group(1), re.I) and ("타이머" in clean or "뒤에" in clean or "후에" in clean):
+        import pc_utilities
+        secs = pc_utilities.parse_korean_duration(m_tm.group(1))
+        if secs:
+            lbl = re.sub(r"^(?:뒤에|후에)\s*", "", (m_tm.group(2) or "").strip())
+            return {"kind": "timer_set", "seconds": secs, "note": lbl, "label": f"타이머 · {pc_utilities.format_duration_ko(secs)}"}
+
+    # Instant Downloads / Recent Files / User Folders
+    if re.search(r"^(?:방금|최근|마지막|제일\s*최근)\s*(?:다운(?:로드)?|받(?:은|아둔))\s*(?:파일|거|것)\s*(?:열어줘|열어|실행해줘|실행)$", clean, re.I):
+        return {"kind": "open_latest_download", "label": "최근 다운로드 열기"}
+    m_fld = re.match(r"^(다운로드|내\s*문서|문서|사진|동영상|바탕화면\s*폴더|downloads|documents|pictures|videos)\s*(?:폴더)?\s*(?:열어줘|열어|보여줘)$", clean, re.I)
+    if m_fld:
+        return {"kind": "open_folder", "folder": m_fld.group(1).strip(), "label": f"{m_fld.group(1).strip()} 폴더 열기"}
+
+    # Instant Chrome Tab / Zoom / Copy-URL / Refresh Convenience (PC only — skip when TV sticky!)
+    if not tv_sticky:
+        if re.search(r"^(?:이\s*페이지|현재\s*페이지|지금|현재)\s*(?:링크|주소|url)\s*(?:복사해줘|복사해|복사)$", low):
+            return {"kind": "chrome_copy_url", "label": "현재 페이지 주소 복사"}
+        if re.search(r"^(?:중복\s*탭|겹친\s*탭)\s*(?:정리해줘|정리|닫아줘|닫아|없애줘)$", clean, re.I):
+            return {"kind": "chrome_close_dups", "label": "중복 탭 정리"}
+        if re.search(r"^(?:방금\s*닫은\s*탭|닫은\s*탭)\s*(?:다시\s*)?(?:열어줘|열어|복구해줘|복구)$", clean, re.I):
+            return {"kind": "hotkey", "key": "ctrl+shift+t", "label": "닫은 탭 다시 열기"}
+        if re.search(r"^(?:새\s*탭|빈\s*탭)\s*(?:열어줘|열어|띄워줘)$", clean, re.I):
+            return {"kind": "hotkey", "key": "ctrl+t", "label": "새 탭 열기"}
+        if re.search(r"^(?:현재\s*탭|이\s*탭)\s*(?:닫아줘|닫아|꺼줘)$", clean, re.I):
+            return {"kind": "chrome_close_active", "label": "현재 탭 닫기"}
+        if re.search(r"^(?:새로고침|새로\s*고침|리로드|refresh|reload)(?:\s*(?:해줘|해|줘))?$", low):
+            return {"kind": "hotkey", "key": "f5", "label": "새로고침"}
+        if re.search(r"^(?:화면|글자|페이지)\s*(?:확대|키워|크게)(?:\s*(?:해줘|해|줘))?$", clean, re.I):
+            return {"kind": "hotkey", "key": "ctrl+=", "label": "화면 확대"}
+        if re.search(r"^(?:화면|글자|페이지)\s*(?:축소|줄여|작게)(?:\s*(?:해줘|해|줘))?$", clean, re.I):
+            return {"kind": "hotkey", "key": "ctrl+-", "label": "화면 축소"}
+        if re.search(r"^(?:화면|글자|배율)\s*(?:원래대로|원래\s*크기(?:로)?|초기화)(?:\s*(?:해줘|해|줘))?$", clean, re.I):
+            return {"kind": "hotkey", "key": "ctrl+0", "label": "화면 원래 크기"}
+
+    # Instant PC Live Health Check
+    if re.search(r"^(?:컴퓨터|pc|피씨|시스템)\s*(?:상태|리소스|온도|속도|메모리|cpu)\s*(?:확인|체크|보여|알려)(?:해줘|줘|주세요)?$", low):
+        return {"kind": "pc_health", "label": "PC 실시간 상태 확인"}
     m_calc = re.match(r"^(?:=|계산(?:\s*해줘)?\s+)(.+)$", clean, re.I)
     if m_calc:
         expr = m_calc.group(1).strip()
@@ -558,6 +607,85 @@ def execute_fast_intent(intent: dict, on_screenshot: Optional[Callable[[str], No
         if res["closed_count"] > 0:
             return True, f"열려 있던 유튜브 음악 탭 {res['closed_count']}개를 모두 닫았어요.", "ai"
         return True, "열려 있는 유튜브 탭이 없어요.", "ai"
+
+    if kind == "chrome_clear_marks":
+        import owner_chrome
+        res = owner_chrome.execute_chrome_action("clear_annotations")
+        return bool(res.get("ok")), ("화면의 색연필 표시를 깔끔하게 지웠어요." if res.get("ok") else str(res.get("error") or "지우기 실패")), "step"
+
+    if kind == "chrome_copy_url":
+        import owner_chrome
+        res = owner_chrome.execute_chrome_action("copy_url")
+        if res.get("ok"):
+            return True, f"현재 페이지 주소를 클립보드에 복사했어요: `{res.get('url', '')[:80]}`", "ai"
+        return False, str(res.get("error") or "주소 복사 실패"), "error"
+
+    if kind == "chrome_close_dups":
+        import owner_chrome
+        res = owner_chrome.execute_chrome_action("close_duplicates")
+        cnt = int(res.get("closed_count") or 0)
+        return True, (f"중복 탭 {cnt}개를 깔끔하게 정리했어요. (남은 탭 {res.get('remaining_tabs', 0)}개)" if cnt else "열려 있는 중복 탭이 없어요."), "ai"
+
+    if kind == "chrome_close_active":
+        import owner_chrome
+        res = owner_chrome.execute_chrome_action("close_tab")
+        if res.get("ok"):
+            return True, f"'{str(res.get('closed_title') or '')[:40]}' 탭을 닫았어요.", "step"
+        return False, str(res.get("error") or "탭 닫기 실패"), "error"
+
+    if kind == "timer_set":
+        import pc_utilities
+        res = pc_utilities.set_timer(int(intent["seconds"]), label=str(intent.get("note") or ""))
+        lbl_part = f" ({res['label']})" if res.get("label") else ""
+        return True, f"**{res['duration']} 타이머**{lbl_part} 맞췄어요. `{res['ends_at']}`에 음성으로 알려드릴게요.", "ai"
+
+    if kind == "timer_list":
+        import pc_utilities
+        res = pc_utilities.list_timers()
+        tms = res.get("timers") or []
+        if not tms:
+            return True, "현재 실행 중인 타이머가 없어요.", "ai"
+        lines = [f"- `{t['remaining']}` 남음 ({t['ends_at']})" + (f" · {t['label']}" if t.get("label") else "") for t in tms]
+        return True, "**실행 중인 타이머**\n" + "\n".join(lines), "ai"
+
+    if kind == "timer_cancel":
+        import pc_utilities
+        res = pc_utilities.cancel_timer(str(intent.get("query") or ""))
+        return True, (f"타이머 {res['cancelled_count']}개를 취소했어요." if res.get("ok") else "취소할 실행 중인 타이머가 없어요."), "ai"
+
+    if kind == "open_folder":
+        import pc_utilities
+        res = pc_utilities.open_user_folder(str(intent.get("folder") or ""))
+        return bool(res.get("ok")), (f"{res['folder']}을(를) 열었어요." if res.get("ok") else str(res.get("error") or "폴더 열기 실패")), "step"
+
+    if kind == "open_latest_download":
+        import pc_utilities
+        res = pc_utilities.find_recent_files(folder="downloads", limit=3, open_first=True)
+        if res.get("ok") and res.get("files"):
+            f0 = res["files"][0]
+            return True, f"가장 최근 다운로드 파일 **{f0['name']}** ({f0['modified']})을(를) 열었어요.", "step"
+        return False, "다운로드 폴더에 최근 파일이 없어요.", "error"
+
+    if kind == "pc_health":
+        import system_hardware
+        res = system_hardware.inspect_live_usage()
+        if not res.get("ok"):
+            return False, str(res.get("error") or "상태 조회 실패"), "error"
+        ram = res.get("ram") or {}
+        gpu_txt = ""
+        if res.get("gpu"):
+            g0 = res["gpu"][0]
+            gpu_txt = f" · GPU `{g0['temp_c']}°C` / `{g0['util_pct']}%` (VRAM `{g0['vram_used_gb']}/{g0['vram_total_gb']}GB`)"
+        top = res.get("top_memory_processes") or []
+        top_str = ", ".join(f"{p['Name']}({p['MB']}MB)" for p in top[:3])
+        vols = " · ".join(f"{v['DeviceID']} `{v['FreeGB']}GB` 여유" for v in (res.get("volumes") or [])[:4])
+        msg = (
+            f"**내 PC 실시간 상태**\n"
+            f"- CPU `{res.get('cpu_pct')}%` · RAM `{ram.get('used_gb')}/{ram.get('total_gb')}GB ({ram.get('used_pct')}%)`{gpu_txt}\n"
+            f"- 메모리 상위: {top_str}\n"
+            f"- 디스크: {vols}"
+        )
+        return True, msg, "ai"
 
     if kind == "youtube_play":
         import browser_tabs
