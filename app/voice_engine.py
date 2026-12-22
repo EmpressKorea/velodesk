@@ -59,12 +59,12 @@ BUTLER_INSTRUCT = os.environ.get(
 
 # Voice presets selectable in Settings (or VELODESK_VOICE_ENGINE env var)
 VOICE_ENGINES = [
-    ("auto", "스마트 여성 비서 선희 (48kHz 잡음제거 · 무료 · 추천)"),
-    ("edge_sunhi", "Edge 뉴럴 선희 (차분·똑똑한 여성 · 무료)"),
+    ("auto", "자동 최고음질 (한·영 네이티브 OpenAI Sage → Edge 선희/Ava · 48kHz)"),
+    ("openai", "OpenAI 네이티브 한·영 여성 비서 (Sage · 영어+한국어 최상)"),
+    ("edge_sunhi", "Edge 뉴럴 선희 / Ava (무료 · 48kHz)"),
     ("edge_hyunsu", "Edge 뉴럴 현수 (차분한 남성 · 무료)"),
     ("edge_butler", "Edge 중후한 집사 (인준 중저음 · 무료)"),
     ("qwen3_butler", "로컬 Qwen3-TTS 집사 (오프라인 GPU · 무료)"),
-    ("openai", "OpenAI Neural TTS (gpt-4o-mini-tts · API 키)"),
     ("sapi", "Windows 오프라인 기본 음성 (SAPI5 UTF-8)"),
 ]
 
@@ -79,6 +79,33 @@ VOICE_SPEEDS = [
 
 def _has_korean(text: str) -> bool:
     return bool(re.search(r"[가-힣]", text or ""))
+
+
+_KO_MONO_PRONOUNCE = [
+    (re.compile(r"\bGoogle\s*TV\b", re.I), "구글 티비"),
+    (re.compile(r"\bApple\s*TV\b", re.I), "애플 티비"),
+    (re.compile(r"\bSmart\s*TV\b", re.I), "스마트 티비"),
+    (re.compile(r"\bVeloDesk\b", re.I), "벨로데스크"),
+    (re.compile(r"\bVello\b|\bVelo\b", re.I), "벨로"),
+    (re.compile(r"\bYouTube\b", re.I), "유튜브"),
+    (re.compile(r"\bNetflix\b", re.I), "넷플릭스"),
+    (re.compile(r"\bDisney\+?\b", re.I), "디즈니플러스"),
+    (re.compile(r"\bAndroid\b", re.I), "안드로이드"),
+    (re.compile(r"\bChrome\b", re.I), "크롬"),
+    (re.compile(r"\bADB(?:-TCP)?\b", re.I), "에이디비"),
+    (re.compile(r"\bTV\b", re.I), "티비"),
+    (re.compile(r"\bIP\b", re.I), "아이피"),
+    (re.compile(r"\bAI\b", re.I), "에이아이"),
+    (re.compile(r"\bPC\b", re.I), "피씨"),
+]
+
+
+def _naturalize_ko_monolingual(sentence: str) -> str:
+    """Prevent monolingual ko-KR-SunHiNeural from reading common English tech words robotically."""
+    s = sentence
+    for pat, repl in _KO_MONO_PRONOUNCE:
+        s = pat.sub(repl, s)
+    return s
 
 
 def clean_for_speech(text: str, max_chars: int = 420) -> str:
@@ -654,17 +681,30 @@ class StreamingVoiceSpeaker:
         # Explicit user selection first
         if pref == "sapi":
             return None, "sapi_utf8"
-        if pref in ("auto", "edge_sunhi"):
-            # Tier 1 Default: Broadcast-grade smart, composed, trustworthy female Korean voice
-            # Zero nasal whine, zero vocoder crackle, zero GPU VRAM, mastered to 48kHz Stereo PCM16
-            w = self._synth_edge(
-                sentence,
-                "ko-KR-SunHiNeural" if is_ko else "en-US-AvaMultilingualNeural",
-                cancel_ev,
-                pitch="-3Hz" if is_ko else "-2Hz",
-            )
+        if pref == "auto":
+            # Tier 1 Default: Native bilingual Korean + American English (OpenAI gpt-4o-mini-tts 'sage')
+            # Eliminates robotic English pronunciation inside Korean AND delivers native English!
+            w = self._synth_openai(sentence, cancel_ev)
             if w:
-                return w, "edge:ko-KR-SunHiNeural" if is_ko else "edge:en-US-AvaMultilingualNeural"
+                return w, "openai:gpt-4o-mini-tts:sage"
+            # Free fallback: ko-KR-SunHiNeural (naturalized tech terms) for Korean, unpitched native en-US-AvaMultilingualNeural for English
+            if is_ko:
+                w = self._synth_edge(_naturalize_ko_monolingual(sentence), "ko-KR-SunHiNeural", cancel_ev, pitch="-3Hz")
+                if w:
+                    return w, "edge:ko-KR-SunHiNeural"
+            else:
+                w = self._synth_edge(sentence, "en-US-AvaMultilingualNeural", cancel_ev, pitch="+0Hz", force_rate=1.0)
+                if w:
+                    return w, "edge:en-US-AvaMultilingualNeural"
+        elif pref == "edge_sunhi":
+            if is_ko:
+                w = self._synth_edge(_naturalize_ko_monolingual(sentence), "ko-KR-SunHiNeural", cancel_ev, pitch="-3Hz")
+                if w:
+                    return w, "edge:ko-KR-SunHiNeural"
+            else:
+                w = self._synth_edge(sentence, "en-US-AvaMultilingualNeural", cancel_ev, pitch="+0Hz", force_rate=1.0)
+                if w:
+                    return w, "edge:en-US-AvaMultilingualNeural"
         elif pref in ("edge_butler", "edge_injoon"):
             w = self._synth_edge(sentence, "ko-KR-InJoonNeural" if is_ko else "en-GB-RyanNeural", cancel_ev, pitch="-10Hz")
             if w:
@@ -722,14 +762,23 @@ class StreamingVoiceSpeaker:
             pass
         return None
 
-    def _synth_edge(self, sentence: str, voice: str, cancel_ev: threading.Event, pitch: str = "+0Hz") -> Optional[bytes]:
+    def _synth_edge(
+        self,
+        sentence: str,
+        voice: str,
+        cancel_ev: threading.Event,
+        pitch: str = "+0Hz",
+        force_rate: Optional[float] = None,
+    ) -> Optional[bytes]:
         if cancel_ev.is_set():
             return None
         try:
             import edge_tts
 
+            spd = self.speed if force_rate is None else force_rate
+
             async def _fetch() -> bytes:
-                pct = int(round((self.speed - 1.0) * 100))
+                pct = int(round((spd - 1.0) * 100))
                 rate_str = f"+{pct}%" if pct >= 0 else f"{pct}%"
                 comm = edge_tts.Communicate(sentence, voice, rate=rate_str, pitch=pitch)
                 buf = bytearray()
@@ -770,18 +819,22 @@ class StreamingVoiceSpeaker:
             return None
         try:
             import httpx
-            r = httpx.post(
+            r = self._get_http().post(
                 "https://api.openai.com/v1/audio/speech",
                 headers={"Authorization": f"Bearer {key}"},
                 json={
                     "model": "gpt-4o-mini-tts",
-                    "voice": "coral",
+                    "voice": "sage",
                     "input": sentence,
-                    "speed": round(self.speed, 2),
+                    "speed": round(min(1.12, max(0.95, self.speed if _has_korean(sentence) else 1.0)), 2),
                     "response_format": "wav",
-                    "instructions": "Speak naturally, warmly, and clearly like a native speaker.",
+                    "instructions": (
+                        "Speak as a calm, intelligent, trustworthy female executive assistant. "
+                        "Use crisp, completely natural native American English pronunciation for English words and sentences, "
+                        "and warm, fluent native Seoul Korean for Korean. Keep a natural conversational rhythm."
+                    ),
                 },
-                timeout=10.0,
+                timeout=12.0,
             )
             if r.status_code == 200 and len(r.content) > 512 and not cancel_ev.is_set():
                 return _tempo_and_trim_wav(r.content, speed=1.0)

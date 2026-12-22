@@ -308,10 +308,11 @@ class RealtimeVoiceSession:
                             "input": {
                                 "format": {"type": "audio/pcm", "rate": REALTIME_SAMPLE_RATE},
                                 "noise_reduction": {"type": "near_field"},
-                                "transcription": {
-                                    "model": "gpt-4o-mini-transcribe",
-                                    "language": self._language,
-                                },
+                                "transcription": (
+                                    {"model": "gpt-4o-mini-transcribe", "language": self._language}
+                                    if self._language and self._language != "auto"
+                                    else {"model": "gpt-4o-mini-transcribe"}
+                                ),
                                 "turn_detection": {
                                     "type": "semantic_vad",
                                     "eagerness": "high",
