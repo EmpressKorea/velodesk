@@ -1952,9 +1952,10 @@ class VeloDeskDesk(QtWidgets.QWidget):
         if self._silent_this_turn:
             self.speaker.stop()
             self._last_input_was_voice = False
-            if self._live_conv:
-                self._set_live_conv(False)
-            self._sync_wake_listener()
+            if self._live_conv and self.isVisible() and self._panel_open:
+                QtCore.QTimer.singleShot(650, self._on_relisten_requested)
+            else:
+                self._sync_wake_listener()
             return
 
         if self._last_input_was_voice and summary and summary != "중지됨":

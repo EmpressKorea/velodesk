@@ -92,6 +92,7 @@ DIRECT_COMMAND_RE = re.compile(
     r"유튜브|유투브|넷플릭스|넷플|디즈니|티빙|쿠팡플레이|웨이브|크롬|메모장|계산기|깃허브|"
     r"구글\s*티비|애플\s*티비|거실\s*티비|티비|텔레비전|페어링|핀\s*코드|리모컨|"
     r"오른쪽|왼쪽|위로|아래로|뒤로\s*가|홈으로|일시정지|음소거|볼륨|다음\s*곡|이전\s*곡|스크린샷|캡처|화면|"
+    r"말고|바꿔|다른\s*거|다른\s*걸로|자막|현악기|클래식|노래|음악|영상|크게|작게|"
     r"\b(?:open|play|search|close|pause|mute|volume|click|scroll|translate|summarize|youtube|netflix|tv)\b"
     r")",
     re.I,
