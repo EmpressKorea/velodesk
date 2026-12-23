@@ -725,7 +725,12 @@ class VeloDeskDesk(QtWidgets.QWidget):
         QtGui.QShortcut(QtGui.QKeySequence("Ctrl+L"), self, self._clear_chat)
         QtGui.QShortcut(QtGui.QKeySequence("Ctrl+Shift+C"), self, self._copy_last_reply)
 
-        # Pre-warm TLS/HTTP2 to OpenAI Skydive Fast + local Whisper (base) in background
+        # Pre-warm persistent Gemini 4 Neon (`agy`) + OpenAI Skydive Fast + local Whisper (base) in background
+        try:
+            import agy_neon_engine
+            agy_neon_engine.warmup_async()
+        except Exception:
+            pass
         velodesk_engine.warmup_connection_async()
         w_model = str(self.cfg.get("whisper_model", "base") or "base")
         if w_model == "tiny":

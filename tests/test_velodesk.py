@@ -601,6 +601,13 @@ def test_chrome_cart_guard_error_pages_and_context_sync() -> None:
     assert sf.extract_wake_command("헤이 밴드") == ""
     assert sf.extract_wake_command("벨로, 벨로, 벨로데스크, 벨로데스크,") == ""
     assert sf.extract_wake_command("이건 별로 안 좋네") is None
+    # 9. Gemini 4 Neon structured JSON tool-call parser
+    import agy_neon_engine as ane
+    tcs1 = ane.extract_tool_calls('{"tool_calls":[{"name":"chrome_control","arguments":{"action":"search","site":"musinsa","value":"남성 겨울 패딩 105"}}]}')
+    assert tcs1 and len(tcs1) == 1 and tcs1[0]["name"] == "chrome_control" and tcs1[0]["arguments"]["site"] == "musinsa", tcs1
+    tcs2 = ane.extract_tool_calls('```json\n{"tool_calls":[{"name":"chrome_control","arguments":{"action":"annotate","duration_ms":0}}]}\n```')
+    assert tcs2 and tcs2[0]["arguments"]["action"] == "annotate", tcs2
+    assert ane.extract_tool_calls("네, 무신사에서 10~15만원대 다운 패딩 2개를 색연필로 표시해드렸어요.") is None
     # get_annotated_items strictly filters by tab_id & expires_at (never leaks stale circles across tabs!)
     orig_ann = list(owner_chrome._LAST_ANNOTATED)
     try:

@@ -58,15 +58,23 @@ def get_status_snapshot() -> dict:
 
 
 def detect_backends() -> list[dict]:
+    import agy_neon_engine
     cfg = multi_router.load_providers_config()
     active = multi_router.get_active_providers(cfg)
     active_names = ", ".join(p["name"] for p in active[:3]) if active else "AI 연결 탭에서 키 입력 또는 Ollama 실행"
+    neon_ok = agy_neon_engine.is_available()
     return [
         {
             "id": "auto",
-            "label": "Auto (VeloDesk Fast)",
+            "label": "Auto (Gemini 4 Neon)" if neon_ok else "Auto (VeloDesk Fast)",
             "available": True,
-            "detail": f"직결 스트리밍 · 활성: {active_names}",
+            "detail": (f"Gemini 4 Neon 지속 세션 · 폴백: {active_names}" if neon_ok else f"직결 스트리밍 · 활성: {active_names}"),
+        },
+        {
+            "id": "agy_neon",
+            "label": "Gemini 4 Neon",
+            "available": neon_ok,
+            "detail": f"Antigravity {agy_neon_engine.DEFAULT_NEON_MODEL} 지속 세션 · 문맥/추론/색연필 최상",
         },
         {
             "id": "multi_race",
@@ -604,6 +612,36 @@ class CommandRunner:
                 cb.on_status("done", f"{mres.winner_name} ({mres.total_ms/1000:.1f}s)")
                 cb.on_done(True, mres.combined_markdown)
                 return
+
+        # Tier 0: Persistent Gemini 4 Neon Engine (Antigravity `agy` stream-json + all VeloDesk tools!)
+        import agy_neon_engine
+        if backend in ("auto", "agy_neon", "agy") and agy_neon_engine.is_available():
+            try:
+                ok_n, ans_n = agy_neon_engine.run_neon_turn(
+                    user_text=user_text,
+                    mode=mode,
+                    history=self.history_snapshot(),
+                    cancel_event=run_cancel,
+                    on_status=cb.on_status,
+                    on_log=cb.on_log,
+                    on_stream=cb.on_stream,
+                    on_screenshot=cb.on_screenshot,
+                    steer_from=steer_from,
+                    prompt_override=prompt_override,
+                )
+                if ok_n:
+                    clean_hist = ans_n[len("__SILENT_PLAY__:"):].strip() if ans_n.startswith("__SILENT_PLAY__:") else ans_n
+                    self._record_turn(user_text, clean_hist)
+                    cb.on_status("done", f"Gemini 4 Neon ({time.perf_counter()-t0:.1f}s)")
+                    cb.on_done(True, ans_n)
+                    return
+            except Exception as e_neon:
+                if backend == "agy_neon":
+                    cb.on_log("error", f"Gemini 4 Neon 오류: {e_neon}")
+                    cb.on_status("error", "Gemini 4 Neon 오류")
+                    cb.on_done(False, str(e_neon))
+                    return
+                cb.on_log("info", f"Gemini 4 Neon 자동 폴백 ({str(e_neon)[:60]})")
 
         # Tool-capable OpenAI fast path first if OpenAI is enabled
         openai_p = next((p for p in active if p["id"] == "openai"), None)
