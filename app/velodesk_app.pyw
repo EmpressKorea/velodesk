@@ -817,7 +817,6 @@ class VeloDeskDesk(QtWidgets.QWidget):
 
     def _open_selection_prompt(self, txt: str) -> None:
         self.summon(focus_input=True)
-        self._open_panel(tab=0)
         if txt:
             preview = re.sub(r"\s+", " ", txt)[:120]
             self._append_chat("info", f"📋 선택된 글 감지됨 ({len(txt)}자): \"{preview}{'...' if len(txt) > 120 else ''}\"")
@@ -2292,7 +2291,6 @@ class VeloDeskDesk(QtWidgets.QWidget):
     def _run_quick(self, cmd: str) -> None:
         self.speaker.stop()
         self._hide_slash_menu()
-        self._open_panel(tab=0)
         self._execute_text(cmd, from_voice=False)
 
     def _open_mesh_url(self) -> None:
@@ -2302,7 +2300,6 @@ class VeloDeskDesk(QtWidgets.QWidget):
         if not url.startswith(("http://", "https://")):
             url = "https://" + url
         self.mesh_url_input.clear()
-        self._open_panel(tab=0)
         self._execute_text(f"/mesh open {url}", from_voice=False)
 
     def _execute_text(self, text: str, from_voice: bool = False) -> None:
@@ -2314,7 +2311,11 @@ class VeloDeskDesk(QtWidgets.QWidget):
         self._task_started_at = time.time()
         self._streaming_text = ""
         self._stream_dirty = False
-        self._open_panel(tab=0)
+        self._hide_toast()
+        if from_voice:
+            self._live_caption_text = text[:38]
+            self._update_island_caption()
+            self._resize_window()
         if self.runner.is_running:
             self._append_chat("info", "진행 중 작업을 새 지시로 전환합니다...")
         self._append_chat("user", text)
@@ -2397,6 +2398,16 @@ class VeloDeskDesk(QtWidgets.QWidget):
             self._render_chat_entries()
         elif ok and summary and summary not in ("__STOP_CONVERSATION__", "중지됨"):
             self._last_ai_text = summary
+
+        # Show sleek auto-fading Floating Toast instead of dropping down the 420px chat drawer
+        self._live_caption_text = ""
+        toast_txt = self._last_ai_text if (ok and self._last_ai_text) else summary
+        if (
+            not self._panel_open
+            and toast_txt
+            and toast_txt not in ("__STOP_CONVERSATION__", "중지됨")
+        ):
+            self._show_toast(toast_txt, elapsed=elapsed, ms=(2400 if self._silent_this_turn else 4200))
 
         if self._panel_open and self.pages.currentIndex() == 3:
             self._refresh_mesh_panel()
@@ -2536,8 +2547,6 @@ class VeloDeskDesk(QtWidgets.QWidget):
         if hasattr(self, "wake_listener"):
             self.wake_listener.pause()
         self.summon(focus_input=False)
-        if not self._panel_open:
-            self._open_panel(tab=0)
         if not self._live_conv:
             self._set_live_conv(True)
         self.speaker.stop()
@@ -2559,8 +2568,6 @@ class VeloDeskDesk(QtWidgets.QWidget):
         else:
             if not self._live_conv:
                 self._set_live_conv(True)
-            if not self._panel_open:
-                self._open_panel(tab=0)
             self._start_voice()
 
     def _start_voice(self) -> None:
@@ -2613,8 +2620,9 @@ class VeloDeskDesk(QtWidgets.QWidget):
             if self._rt_voice:
                 self._rt_voice.cancel()
                 self._rt_voice = None
-            self._open_panel(tab=0)
-            self._append_chat("error", self._mic.error or "마이크를 시작할 수 없습니다.")
+            err_m = self._mic.error or "마이크를 시작할 수 없습니다."
+            self._append_chat("error", err_m)
+            self._show_toast(err_m, ms=3000)
             self._sync_wake_listener()
             return
         self._recording = True
@@ -2723,8 +2731,8 @@ class VeloDeskDesk(QtWidgets.QWidget):
                 self._set_visual_state("listening", "연속 대화 대기 재연결 중...")
                 QtCore.QTimer.singleShot(900, lambda: self._on_relisten_requested(reset_idle=False))
                 return
-            self._open_panel(tab=0)
             self._append_chat("error", f"음성 변환 실패: {err}")
+            self._show_toast(f"음성 변환 실패: {err}", ms=3000)
             self._set_visual_state("error", "음성 변환 실패")
             self._done_reset_timer.start(2000)
             self._sync_wake_listener()
