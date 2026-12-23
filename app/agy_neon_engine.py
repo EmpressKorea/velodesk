@@ -34,8 +34,110 @@ CREATE_NO_WINDOW = 0x08000000
 DEFAULT_NEON_MODEL = os.environ.get("VELODESK_NEON_MODEL", "gemini-4-neon-low").strip() or "gemini-4-neon-low"
 _MAX_SESSION_TURNS = 24
 _TURN_TIMEOUT_S = 55.0
+_TEACHER_LOCK = threading.Lock()
+_LAST_TEACHER_ID: str = ""
 
 _FENCED_JSON_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.S | re.I)
+
+
+def _teacher_log_path() -> Path:
+    train_root = Path(r"D:\AI\velodesk-train\data")
+    if train_root.parent.exists():
+        train_root.mkdir(parents=True, exist_ok=True)
+        return train_root / "teacher_trajectories.jsonl"
+    p = win_native.data_dir() / "teacher-trajectories.jsonl"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def _mark_last_teacher_corrected() -> None:
+    """Quarantine the immediately preceding Gemini 4 Neon trajectory when the user corrects it."""
+    global _LAST_TEACHER_ID
+    with _TEACHER_LOCK:
+        tid = _LAST_TEACHER_ID
+        _LAST_TEACHER_ID = ""
+        if not tid:
+            return
+        p = _teacher_log_path()
+        if not p.exists():
+            return
+        try:
+            lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+            changed = False
+            for i in range(len(lines) - 1, -1, -1):
+                try:
+                    obj = json.loads(lines[i])
+                except Exception:
+                    continue
+                if obj.get("id") == tid:
+                    obj["corrected"] = True
+                    lines[i] = json.dumps(obj, ensure_ascii=False)
+                    changed = True
+                    break
+            if changed:
+                p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        except Exception:
+            pass
+
+
+def _save_teacher_trajectory(
+    user_text: str,
+    context_block: str,
+    steps: list[dict[str, Any]],
+    final_answer: str,
+    mode: str,
+    had_error: bool,
+) -> None:
+    """Record a verified successful Gemini 4 Neon turn for Teacher->Student distillation into local velodesk-brain."""
+    global _LAST_TEACHER_ID
+    if had_error or not final_answer or not user_text:
+        return
+    if len(user_text.strip()) < 3 and not steps:
+        return
+    red = context_memory.redact_secrets
+    traj_id = f"neon_{int(time.time() * 1000)}"
+    msgs: list[dict[str, Any]] = []
+    u_content = red(user_text.strip())[:400]
+    if context_block:
+        u_content = f"{red(context_block)[:600]}\n\n{u_content}"
+    msgs.append({"role": "user", "content": u_content})
+    used_tools: list[str] = []
+    for st in steps:
+        tcs_out = []
+        for tc in st.get("tool_calls") or []:
+            nm = str(tc.get("name") or "")
+            if nm and nm not in used_tools:
+                used_tools.append(nm)
+            tcs_out.append({
+                "type": "function",
+                "function": {"name": nm, "arguments": json.loads(red(json.dumps(tc.get("arguments") or {}, ensure_ascii=False)))},
+            })
+        if tcs_out:
+            msgs.append({"role": "assistant", "content": "", "tool_calls": tcs_out})
+        for tr in st.get("tool_results") or []:
+            msgs.append({
+                "role": "tool",
+                "name": str(tr.get("name") or ""),
+                "content": red(str(tr.get("content") or ""))[:1400],
+            })
+    msgs.append({"role": "assistant", "content": red(final_answer.strip())[:700]})
+    rec = {
+        "id": traj_id,
+        "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "teacher_model": DEFAULT_NEON_MODEL,
+        "mode": mode,
+        "used_tools": used_tools,
+        "corrected": False,
+        "messages": msgs,
+    }
+    with _TEACHER_LOCK:
+        try:
+            p = _teacher_log_path()
+            with p.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            _LAST_TEACHER_ID = traj_id
+        except Exception:
+            pass
 
 
 def find_agy_exe() -> Optional[Path]:
@@ -433,6 +535,8 @@ def run_neon_turn(
     desktop_ctx = fast_actions.capture_desktop_context()
     mem = context_memory.get_memory()
     effective_user = prompt_override or eng._normalize_voice_stt(user_text)
+    if not prompt_override and context_memory._CORRECTION_RE.search(effective_user or ""):
+        _mark_last_teacher_corrected()
 
     ctx_block = mem.build_context_block(desktop_ctx)
     now_str = time.strftime("%Y-%m-%d %H:%M")
@@ -464,6 +568,7 @@ def run_neon_turn(
     step_num = 0
     silent_playback = False
     turn_actions: list[dict[str, Any]] = []
+    teacher_steps: list[dict[str, Any]] = []
     guard_retries = 0
     final_answer = ""
 
@@ -503,9 +608,18 @@ def run_neon_turn(
             if not prompt_override:
                 any_err = any(not bool(a.get("ok", True)) for a in turn_actions)
                 mem.record_turn(effective_user, out_txt, turn_actions, had_error=any_err)
+                _save_teacher_trajectory(
+                    user_text=effective_user,
+                    context_block=ctx_block,
+                    steps=teacher_steps,
+                    final_answer=out_txt,
+                    mode=mode,
+                    had_error=any_err,
+                )
             return True, (f"__SILENT_PLAY__:{out_txt}" if silent_playback else out_txt)
 
         result_blocks: list[str] = []
+        step_results_log: list[dict[str, str]] = []
         for tc in tool_calls[:6]:
             if cancel_event.is_set():
                 return False, "중지됨"
@@ -525,6 +639,8 @@ def run_neon_turn(
                 silent_playback = True
                 on_status("silent_play", f"{friendly} · 재생 시작")
             result_blocks.append(f"Tool `{fn_name}` result:\n{res_text[:3400]}")
+            step_results_log.append({"name": fn_name, "content": res_text[:1400]})
+        teacher_steps.append({"tool_calls": tool_calls[:6], "tool_results": step_results_log})
 
         next_prompt = (
             "[TOOL_RESULTS]\n"

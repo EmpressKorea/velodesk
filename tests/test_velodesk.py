@@ -608,6 +608,26 @@ def test_chrome_cart_guard_error_pages_and_context_sync() -> None:
     tcs2 = ane.extract_tool_calls('```json\n{"tool_calls":[{"name":"chrome_control","arguments":{"action":"annotate","duration_ms":0}}]}\n```')
     assert tcs2 and tcs2[0]["arguments"]["action"] == "annotate", tcs2
     assert ane.extract_tool_calls("네, 무신사에서 10~15만원대 다운 패딩 2개를 색연필로 표시해드렸어요.") is None
+    # Teacher->Student trajectory distillation + automatic correction quarantine
+    with tempfile.TemporaryDirectory() as td_t:
+        orig_fn = ane._teacher_log_path
+        ane._teacher_log_path = lambda: Path(td_t) / "teacher.jsonl"
+        try:
+            ane._save_teacher_trajectory(
+                user_text="무신사에서 10~15만원 다운 패딩 찾아줘",
+                context_block="[CONVERSATION]",
+                steps=[{"tool_calls": [{"name": "chrome_control", "arguments": {"action": "search", "site": "musinsa", "value": "다운 패딩"}}], "tool_results": [{"name": "chrome_control", "content": '{"ok":true}'}]}],
+                final_answer="네, 무신사에서 다운 패딩을 색연필로 표시해드렸어요.",
+                mode="act",
+                had_error=False,
+            )
+            rows = [json.loads(l) for l in (Path(td_t) / "teacher.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+            assert len(rows) == 1 and rows[0]["corrected"] is False and rows[0]["used_tools"] == ["chrome_control"], rows
+            ane._mark_last_teacher_corrected()
+            rows2 = [json.loads(l) for l in (Path(td_t) / "teacher.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+            assert rows2[0]["corrected"] is True, rows2
+        finally:
+            ane._teacher_log_path = orig_fn
     # get_annotated_items strictly filters by tab_id & expires_at (never leaks stale circles across tabs!)
     orig_ann = list(owner_chrome._LAST_ANNOTATED)
     try:
